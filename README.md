@@ -10,6 +10,11 @@ blocks, so Mac OS stays installed next to NetBSD.
 
 **Status: experimental.**
 
+<p>
+<img src="photos/pb1400-x11-btop.jpg" width="380" alt="PowerBook 1400cs running btop in an X11 xterm">
+<img src="photos/pb1400-x11-xeyes-dmesg.jpg" width="380" alt="PowerBook 1400cs running X11 with xeyes, xcalc and the kernel log">
+</p>
+
 ## Status on real hardware
 
 | Hardware | State |
