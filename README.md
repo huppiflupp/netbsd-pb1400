@@ -32,7 +32,7 @@ blocks, so Mac OS stays installed next to NetBSD.
 | SCSI (NCR 53C80, `pbsbc`) | attaches; untested with devices on real hardware |
 | Floppy (82078), battery/charging, sleep, brightness, IrDA, sound input, video-out card | not supported |
 
-A boot log from the real machine is in [hardware-logs/](hardware-logs/).
+A boot log from the real machine (`dmesg`, `vmstat -i`, `top`) is in [hardware-logs/](hardware-logs/).
 
 ## What is in this repository
 

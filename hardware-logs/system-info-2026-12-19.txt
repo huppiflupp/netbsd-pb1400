@@ -1,0 +1,42 @@
+NetBSD pb1400 11.99.11 NetBSD 11.99.11 (PB1400) #128: Sat Dec 19 18:31:20 CET 2026  builder@host:/usr/obj/evbppc/sys/arch/evbppc/compile/PB1400 evbppc
+===
+hw.model = 603e (rev 4.0)
+hw.machine = evbppc
+hw.physmem = 49684480
+hw.usermem = 49684480
+hw.pbpmu_power0 = 1024
+hw.pbpmu_power1 = 1792
+===
+interrupt         total rate
+cpu0 clock        11599  100
+m2 irq 4            150    1
+m2 irq 4 masked     122    1
+m2 irq 12            30    0
+m2 irq 12 masked      3    0
+m2 irq 33          2635   22
+m2 irq 33 masked    809    7
+m2 irq 32             2    0
+m2 irq 24           754    6
+m2 irq 24 masked    227    1
+Total             16331  142
+
+===
+load averages:  0.81,  0.28,  0.11;               up 0+00:02:26        18:48:44
+13 processes: 12 sleeping, 1 on CPU
+CPU states:  0.0% user,  0.0% nice,  1.9% system,  1.9% interrupt, 96.1% idle
+Memory: 21M Act, 11M Exec, 2904K File, 15M Free
+Swap: 64M Total, 64M Free / Pools: 5748K Used / Network: 
+
+  PID USERNAME PRI NICE   SIZE   RES STATE       TIME   WCPU    CPU COMMAND
+  746 root      83    0    22M   10M poll        0:01 26.72%  6.93% sshd-session
+  601 root      84    0    16M 4344K poll        0:01  3.87%  3.52% sshd
+    0 root      96    0     0K 4976K trex_eve    0:10  1.92%  1.90% [system]
+  864 root      83    0  6480K 1548K pipe_rd     0:00  2.05%  0.20% head
+  795 root      36    0  8016K 2400K CPU         0:00  0.00%  0.00% top
+===
+Filesystem     Size   Used  Avail %Cap Mounted on
+/dev/dk1       457M   404M    30M  94% /
+kernfs         1.0K   1.0K     0B 100% /kern
+ptyfs          1.0K   1.0K     0B 100% /dev/pts
+procfs         4.0K   4.0K     0B 100% /proc
+tmpfs           16M   4.0K    16M   1% /tmp

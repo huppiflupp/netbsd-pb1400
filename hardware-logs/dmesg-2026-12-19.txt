@@ -1,0 +1,87 @@
+[     1.000000] Copyright (c) 1996, 1997, 1998, 1999, 2000, 2001, 2002, 2003,
+[     1.000000]     2004, 2005, 2006, 2007, 2008, 2009, 2010, 2011, 2012, 2013,
+[     1.000000]     2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023,
+[     1.000000]     2024, 2025, 2026
+[     1.000000]     The NetBSD Foundation, Inc.  All rights reserved.
+[     1.000000] Copyright (c) 1982, 1986, 1989, 1991, 1993
+[     1.000000]     The Regents of the University of California.  All rights reserved.
+
+[     1.000000] NetBSD 11.99.11 (PB1400) #128: Sat Dec 19 18:31:20 CET 2026
+[     1.000000] 	builder@host:/usr/obj/evbppc/sys/arch/evbppc/compile/PB1400
+[     1.000000] Model: PowerBook 1400
+[     1.000000] total memory = 48520 KB
+[     1.000000] avail memory = 43352 KB
+[     1.000000] timecounter: Timecounters tick every 10.000 msec
+[     1.000000] mainbus0 (root): PowerBook (NuBus generation, Gestalt 310)
+[     1.000000] cpu0 at mainbus0: 603e (rev 4.0), ID 0 (primary)
+[     1.000000] cpu0: HID0 0x90c008<DOZE,DPM,ICE,DCE,ABE>, powersave: 1
+[     1.000000] cpu0: 133.33 MHz, Bus 33.33 MHz
+[     1.000000] zsc0 at mainbus0 addr 0x50f04000 irq 4
+[     1.000000] zstty0 at zsc0 channel 0 (console i/o)
+[     1.000000] zstty1 at zsc0 channel 1
+[     1.000000] pbpmu0 at mainbus0 addr 0x50f00000 irq 12: PMU version 6
+[     1.000000] nadb0 at pbpmu0: Apple Desktop Bus
+[     1.000000] wdc0 at mainbus0 addr 0x50f1a000 irq 33
+[     1.000000] atabus0 at wdc0 channel 0
+[     1.000000] wdc1 at mainbus0 addr 0x50f1a080 irq 32
+[     1.000000] atabus1 at wdc1 channel 0
+[     1.000000] pbsbc0 at mainbus0 addr 0x50f10000 irq 19
+[     1.000000] scsibus0 at pbsbc0: 8 targets, 8 luns per target
+[     1.000000] ecscfb0 at mainbus0 addr 0x60000000 irq 25: 800 x 600, 16 Bit, Console
+[     1.000000] ecscfb0: framebuffer at 0x60000000, size 800x600, depth 16, stride 1600
+[     1.000000] ecscfb0: shadow framebuffer enabled, size 937 KB
+[     1.000000] wsdisplay0 at ecscfb0 kbdmux 1: console (default, vt100 emulation)
+[     1.000000] wsmux1: connecting to wsdisplay0
+[     1.000000] wsdisplay0: screen 1-3 added (default, vt100 emulation)
+[     1.000000] trex0 at mainbus0 addr 0x50f1c000 irq 24: TREX PCMCIA, 2 sockets
+[     1.000000] pcmcia0 at trex0
+[     1.000000] pcmcia1 at trex0
+[     1.000000] pbaudio0 at mainbus0 addr 0x50f14000 irq 20: Singer/EASC, Version 0xbb, 22050 Hz, Stereo
+[     1.000000] audio0 at pbaudio0: playback
+[     1.000000] audio0: slinear_be:16 -> ulinear_le:8 2ch 22050Hz, blk 2048 bytes (46.4ms) for playback
+[     1.000000] spkr0 at audio0: PC Speaker (synthesized)
+[     1.000000] wsbell at spkr0 not configured
+[     1.000000] pbfd at mainbus0 addr 0x50f16000 irq 21 not configured
+[     1.000000] vmmask 3e000000 schedmask 3f000000 highmask 7f000000
+[     1.000000] WARNING: system needs entropy for security; see entropy(7)
+[     1.000000] timecounter: Timecounter "mftb" frequency 8333333 Hz quality 100
+[     1.000003] timecounter: Timecounter "clockinterrupt" frequency 100 Hz quality 0
+[     1.009876] scsibus0: waiting 2 seconds for devices to settle...
+[     1.009876] trex0: Socket 0: STATUS ffffffff -> 0c (card absent)
+[     1.009876] trex0: Socket 1: STATUS ffffffff -> 00 (card present)
+[     2.119780] trex0: Socket 1: ready after 1 ms, CFG 19 POWER 02 STATUS 73 INTSTAT 00
+[     2.119780] trex0: Socket 1: CIS even: 01 02 00 ff 17 03 43 02 ff 20 04 01 01 74 05 21 odd: 01 02 00 ff 17 03 43 02
+[     2.119780] ep0 at pcmcia1 function 0: <3Com, 3C574-TX Fast EtherLink PC Card, A, 001>
+[     2.119780] trex0: Socket 1: I/O 0x300+0x20 Width 0 CFG 19: ff ff ff ff ff ff ff
+[     2.119780] trex0: 1 Interrupts, 1 consecutive unhandled, INTSTAT 00/00 STATUS 0c/73
+[     2.119780] ep0: CCR base 0x10000 mask 0x3, entry 1, COR 41 CSR 80
+[     2.119780] ep0: I/O without writing: 50 6d 57 40 00 00 00 00 00 00 7f 06 01 02 00 00
+[     2.119780] ep0: 16-bit probe mode 0: 1->2000 4->8000 6->c000 0->0000 MFG 6d50 good
+[     2.361883] ep0: address 00:10:4b:xx:xx:xx, 64KB word-wide FIFO, 1:1 Rx:Tx split
+[     2.620290] ukphy0 at ep0 phy 0: OUI 0x00039c, model 0x0014, rev. 3
+[     2.620290] ukphy0: 10baseT, 10baseT-FDX, 100baseTX, 100baseTX-FDX, auto
+[     7.309930] adbkbd0 at nadb0 addr 2: PowerBook extended keyboard (ISO layout)
+[     7.570154] wskbd0 at adbkbd0: console keyboard, using wsdisplay0
+[     7.810345] wsmouse0 at adbkbd0 mux 0
+[     7.810345] adbms0 at nadb0 addr 3: EMP trackpad <tpad> 2-button, 400 dpi
+[     8.330244] wsmouse1 at adbms0 mux 0
+[    11.350097] wd0 at atabus0 drive 0
+[    11.350097] wd0: <IBM-DMCA-21440>
+[    11.350097] wd0: drive supports 16-sector PIO transfers, LBA addressing
+[    11.350097] wd0: 1378 MB, 2800 cyl, 16 head, 63 sec, 512 bytes/sect x 2822400 sectors
+[    12.090146] autoconfiguration error: wd0: WARNING: clamping number of blocks to 512 (was 2822399)
+[    12.320388] dk0 at wd0: "MacOS", 1879542 blocks at 768, type: hfs
+[    12.320388] dk1 at wd0: "NetBSD-root", 942080 blocks at 1880310, type: sysv
+[    12.320388] wd0: drive supports PIO mode 4, DMA mode 2
+[    12.820551] atapibus0 at atabus1: 2 targets
+[    13.060179] cd0 at atapibus0 drive 0: <CD-211E, , 3.0E> cdrom removable
+[    13.060179] cd0: drive supports PIO mode 4, DMA mode 2
+[    13.060179] WARNING: 1 error while detecting hardware; check system log.
+[    13.060179] boot device: dk1
+[    13.780200] root on dk1
+[    14.110234] root file system type: ffs
+[    14.330426] kern.module.path=/stand/evbppc/11.99.11/modules
+[    19.190681] entropy: best effort
+[    34.082033] trex0: 2 Interrupts, 0 consecutive unhandled, INTSTAT 00/00 STATUS 0c/53
+[    36.862206] trex0: 3 Interrupts, 0 consecutive unhandled, INTSTAT 00/00 STATUS 0c/53
+[    73.115656] trex0: Socket 1: Card is being polled (Interrupt lost, caught)
