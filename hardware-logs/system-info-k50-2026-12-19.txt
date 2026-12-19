@@ -1,0 +1,37 @@
+===
+NetBSD pb1400 11.99.11 NetBSD 11.99.11 (PB1400) #126: Sat Dec 19 17:33:20 CET 2026  builder@host:/usr/obj/evbppc/sys/arch/evbppc/compile/PB1400 evbppc
+===
+hw.model = 603e (rev 4.0)
+hw.machine = evbppc
+hw.physmem = 49684480
+hw.usermem = 49684480
+===
+interrupt          total rate
+cpu0 clock        137746   99
+m2 irq 4             124    0
+m2 irq 4 masked       95    0
+m2 irq 12           5086    3
+m2 irq 12 masked     268    0
+m2 irq 33          11342    8
+m2 irq 33 masked    1827    1
+m2 irq 32              2    0
+m2 irq 24           7187    5
+m2 irq 24 masked     296    0
+Total             163973  118
+
+===
+load averages:  0.08,  0.07,  0.15;               up 0+00:23:29        17:11:50
+11 processes: 10 sleeping, 1 on CPU
+CPU states:  0.0% user,  0.0% nice,  4.0% system,  1.0% interrupt, 95.0% idle
+Memory: 23M Act, 7376K Inact, 11M Exec, 14M File, 4400K Free
+Swap: 64M Total, 1112K Used, 63M Free / Pools: 6876K Used / Network: 
+
+  PID USERNAME PRI NICE   SIZE   RES STATE       TIME   WCPU    CPU COMMAND
+ 1129 root      85    0    22M   10M poll        0:01 14.80%  4.88% sshd-session
+===
+Filesystem     Size   Used  Avail %Cap Mounted on
+/dev/dk1       457M   404M    30M  94% /
+kernfs         1.0K   1.0K     0B 100% /kern
+ptyfs          1.0K   1.0K     0B 100% /dev/pts
+procfs         4.0K   4.0K     0B 100% /proc
+tmpfs           16M   4.0K    16M   1% /tmp

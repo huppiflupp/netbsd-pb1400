@@ -1,0 +1,15 @@
+#	$NetBSD$
+#
+# PB1400 with debugging: DDB, DIAGNOSTIC, kernel symbols, debug info.
+# Build: netbsd/kernel-build.sh PB1400_DEBUG
+#        -> obj/evbppc/sys/arch/evbppc/compile/PB1400_DEBUG/netbsd
+
+include 	"arch/evbppc/conf/PB1400"
+
+ident 		"PB1400_DEBUG"
+
+options 	DIAGNOSTIC
+options 	DDB
+options 	DDB_HISTORY_SIZE=100
+options 	NCR5380_DEBUG
+makeoptions	DEBUG="-g"

@@ -1,0 +1,32 @@
+#	$NetBSD$
+#
+# PowerBook 1400 (NuBus generation, without Open Firmware)
+
+maxpartitions 16
+maxusers 2 8 32
+
+include "arch/powerpc/pic/files.pic"
+
+file	arch/evbppc/pb1400/autoconf.c
+file	arch/powerpc/powerpc/clock.c
+file	arch/evbppc/pb1400/machdep.c
+file	arch/evbppc/pb1400/earlycons.c
+file	arch/evbppc/pb1400/pic_m2.c
+
+include "dev/ata/files.ata"
+include "dev/scsipi/files.scsipi"
+include "dev/pcmcia/files.pcmcia"
+include "dev/adb/files.adb"
+
+file dev/md_root.c	memory_disk_hooks
+
+define	mainbus { [addr=-1], [irq=-1] }
+device	mainbus: mainbus
+attach	mainbus at root
+file	arch/evbppc/pb1400/mainbus.c		mainbus
+
+device	cpu
+attach	cpu at mainbus
+file	arch/evbppc/pb1400/cpu.c		cpu
+
+include "arch/evbppc/pb1400/dev/files.dev"

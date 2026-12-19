@@ -1,0 +1,3315 @@
+diff --git a/scripts/src/bus.lua b/scripts/src/bus.lua
+index 75f1aa61..f2785d18 100644
+--- a/scripts/src/bus.lua
++++ b/scripts/src/bus.lua
+@@ -4838,6 +4838,10 @@ if BUSES["PCCARD"] then
+ 		MAME_DIR .. "src/devices/bus/pccard/konami_dual.h",
+ 		MAME_DIR .. "src/devices/bus/pccard/linflash.cpp",
+ 		MAME_DIR .. "src/devices/bus/pccard/linflash.h",
++		MAME_DIR .. "src/devices/bus/pccard/ne2000pcc.cpp",
++		MAME_DIR .. "src/devices/bus/pccard/ne2000pcc.h",
++		MAME_DIR .. "src/devices/bus/pccard/pb_cfcard.cpp",
++		MAME_DIR .. "src/devices/bus/pccard/pb_cfcard.h",
+ 		MAME_DIR .. "src/devices/bus/pccard/sram.cpp",
+ 		MAME_DIR .. "src/devices/bus/pccard/sram.h",
+ 	}
+diff --git a/src/devices/bus/pccard/ne2000pcc.cpp b/src/devices/bus/pccard/ne2000pcc.cpp
+new file mode 100644
+index 00000000..b8a9626a
+--- /dev/null
++++ b/src/devices/bus/pccard/ne2000pcc.cpp
+@@ -0,0 +1,192 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++/***************************************************************************
++
++    NE2000-compatible PC Card (DP8390 + 16 KB buffer), CIS like D-Link DE-660.
++
++    Attribute memory: CIS on even bytes, Configuration Option Register
++    at 0x3f8, Configuration and Status Register at 0x3fa.
++    I/O space (5 address lines): 0x00-0x0f DP8390, 0x10 data port
++    (Remote-DMA), 0x1f Reset. The MAC address is in the Station PROM.
++
++***************************************************************************/
++
++#include "emu.h"
++#include "ne2000pcc.h"
++
++DEFINE_DEVICE_TYPE(PCCARD_NE2000, ne2000_pccard_device, "ne2000_pccard", "NE2000 PC Card (D-Link DE-660)")
++
++ne2000_pccard_device::ne2000_pccard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
++	device_t(mconfig, PCCARD_NE2000, tag, owner, clock),
++	device_pccard_interface(mconfig, *this),
++	m_dp8390(*this, "dp8390d"),
++	m_cor(0), m_csr(0), m_irq(0)
++{
++}
++
++void ne2000_pccard_device::device_add_mconfig(machine_config &config)
++{
++	DP8390D(config, m_dp8390);
++	m_dp8390->irq_callback().set(FUNC(ne2000_pccard_device::irq_w));
++	m_dp8390->mem_read_callback().set(FUNC(ne2000_pccard_device::mem_read));
++	m_dp8390->mem_write_callback().set(FUNC(ne2000_pccard_device::mem_write));
++}
++
++void ne2000_pccard_device::device_start()
++{
++	static const char vers1[] = "D-Link\0DE-660\0";
++	m_cis.clear();
++	// CISTPL_DEVICE: no memory
++	m_cis.insert(m_cis.end(), { CISTPL_DEVICE, 0x03, 0x00, 0x00, 0xff });
++	// CISTPL_VERS_1
++	m_cis.push_back(CISTPL_VERS_1);
++	m_cis.push_back(2 + sizeof(vers1) - 1 + 1);
++	m_cis.push_back(0x04); m_cis.push_back(0x01);
++	m_cis.insert(m_cis.end(), vers1, vers1 + sizeof(vers1) - 1);
++	m_cis.push_back(0xff);
++	// CISTPL_CONFIG: 2-byte register address, last index 0x20, base 0x3f8, COR only
++	m_cis.insert(m_cis.end(), { CISTPL_CONFIG, 0x05, 0x01, 0x20, 0xf8, 0x03, 0x01 });
++	// CISTPL_CFTABLE_ENTRY: Index 0x20 (Default), Interface Byte 0x41 = I/O card, I/O + IRQ
++	//   I/O: 5 lines, 8+16 bit, one region 0x300/32; IRQ: level, mask follows
++	m_cis.insert(m_cis.end(), { CISTPL_CFTABLE_ENTRY, 0x0b, 0xe0, 0x41, 0x18, 0xe5, 0x60, 0x00, 0x03, 0x1f, 0x30, 0xff, 0xff });
++	// CISTPL_FUNCID: Network
++	m_cis.insert(m_cis.end(), { CISTPL_FUNCID, 0x02, 0x06, 0x00 });
++	m_cis.push_back(CISTPL_END);
++
++	// MAC 00:80:c8 (D-Link) + suffix derived from device name
++	uint8_t mac[6] = { 0x00, 0x80, 0xc8, 0x14, 0x00, 0x01 };
++	if (std::string(tag()).find("slot1") != std::string::npos)
++		mac[5] = 0x02;
++	m_dp8390->set_mac(mac);
++	memset(m_prom, 0x57, sizeof(m_prom));
++	memcpy(m_prom, mac, 6);
++
++	save_item(NAME(m_ram));
++	save_item(NAME(m_cor));
++	save_item(NAME(m_csr));
++	save_item(NAME(m_irq));
++}
++
++void ne2000_pccard_device::device_reset()
++{
++	m_cor = 0;
++	m_csr = 0;
++	m_irq = 0;
++	memcpy(m_prom, &m_dp8390->get_mac()[0], 6);
++	m_cd1_cb(0);   // Card inserted (CD active low)
++	m_cd2_cb(0);
++	update_ireq();
++}
++
++void ne2000_pccard_device::update_ireq()
++{
++	// IREQ only in I/O mode (configuration selected)
++	m_ireq_cb(((m_cor & 0x3f) != 0 && m_irq) ? 1 : 0);
++}
++
++void ne2000_pccard_device::irq_w(int state)
++{
++	m_irq = state;
++	if (state) m_csr |= 0x02; else m_csr &= ~0x02;
++	update_ireq();
++}
++
++uint16_t ne2000_pccard_device::read_reg(offs_t offset, uint16_t mem_mask)
++{
++	if (offset < m_cis.size())
++		return 0xff00 | m_cis[offset];
++	switch (offset)
++	{
++	case 0x3f8 / 2: return 0xff00 | m_cor;
++	case 0x3fa / 2: return 0xff00 | m_csr;
++	}
++	return 0xffff;
++}
++
++void ne2000_pccard_device::write_reg(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	if (!ACCESSING_BITS_0_7)
++		return;
++	switch (offset)
++	{
++	case 0x3f8 / 2:
++		if (data & 0x80)
++		{
++			// SRESET
++			m_dp8390->dp8390_reset(ASSERT_LINE);
++			m_dp8390->dp8390_reset(CLEAR_LINE);
++			m_cor = 0;
++		}
++		else
++			m_cor = data & 0x7f;
++		update_ireq();
++		break;
++	case 0x3fa / 2:
++		m_csr = (m_csr & 0x02) | (data & 0x7c);
++		break;
++	}
++}
++
++uint16_t ne2000_pccard_device::read_io(offs_t offset, uint16_t mem_mask)
++{
++	offs_t const port = (offset << 1) & 0x1f;
++	if (port < 16)
++	{
++		uint16_t const low = ACCESSING_BITS_0_7 ? m_dp8390->cs_read(port) : 0xff;
++		uint16_t const high = ACCESSING_BITS_8_15 ? m_dp8390->cs_read(port + 1) : 0xff;
++		return low | (high << 8);
++	}
++	if (port == 0x10)
++	{
++		// Data port: word access in word mode, otherwise one byte
++		uint16_t const data = m_dp8390->remote_read();
++		return (mem_mask == 0xff00) ? (data << 8) : data;
++	}
++	if (port == 0x1e && ACCESSING_BITS_8_15)
++	{
++		m_dp8390->dp8390_reset(ASSERT_LINE);
++		m_dp8390->dp8390_reset(CLEAR_LINE);
++		return 0;
++	}
++	return 0xffff;
++}
++
++void ne2000_pccard_device::write_io(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	offs_t const port = (offset << 1) & 0x1f;
++	if (port < 16)
++	{
++		if (ACCESSING_BITS_0_7)
++			m_dp8390->cs_write(port, data & 0xff);
++		if (ACCESSING_BITS_8_15)
++			m_dp8390->cs_write(port + 1, data >> 8);
++		return;
++	}
++	if (port == 0x10)
++	{
++		m_dp8390->remote_write((mem_mask == 0xff00) ? (data >> 8) : data);
++		return;
++	}
++	if (port == 0x1e && ACCESSING_BITS_8_15)
++	{
++		m_dp8390->dp8390_reset(ASSERT_LINE);
++		m_dp8390->dp8390_reset(CLEAR_LINE);
++	}
++}
++
++uint8_t ne2000_pccard_device::mem_read(offs_t offset)
++{
++	offset &= ~0x8000;
++	if (offset < 32)
++		return m_prom[offset >> 1];
++	if (offset < 16 * 1024 || offset >= 32 * 1024)
++		return 0xff;
++	return m_ram[offset - 16 * 1024];
++}
++
++void ne2000_pccard_device::mem_write(offs_t offset, uint8_t data)
++{
++	offset &= ~0x8000;
++	if (offset >= 16 * 1024 && offset < 32 * 1024)
++		m_ram[offset - 16 * 1024] = data;
++}
+diff --git a/src/devices/bus/pccard/ne2000pcc.h b/src/devices/bus/pccard/ne2000pcc.h
+new file mode 100644
+index 00000000..a3eda862
+--- /dev/null
++++ b/src/devices/bus/pccard/ne2000pcc.h
+@@ -0,0 +1,46 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++#ifndef MAME_BUS_PCCARD_NE2000PCC_H
++#define MAME_BUS_PCCARD_NE2000PCC_H
++
++#pragma once
++
++#include "pccard.h"
++#include "machine/dp8390.h"
++
++// NE2000-compatible 16-bit PC Card (based on D-Link DE-660)
++class ne2000_pccard_device : public device_t, public device_pccard_interface
++{
++public:
++	ne2000_pccard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
++
++	virtual uint16_t read_memory(offs_t offset, uint16_t mem_mask = ~0) override { return 0xffff; }
++	virtual void write_memory(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override {}
++	virtual uint16_t read_reg(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++
++protected:
++	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
++	virtual void device_start() override ATTR_COLD;
++	virtual void device_reset() override ATTR_COLD;
++
++private:
++	void irq_w(int state);
++	uint8_t mem_read(offs_t offset);
++	void mem_write(offs_t offset, uint8_t data);
++	void update_ireq();
++
++	required_device<dp8390d_device> m_dp8390;
++	std::vector<uint8_t> m_cis;
++	uint8_t m_prom[16];
++	uint8_t m_ram[16 * 1024];
++	uint8_t m_cor;
++	uint8_t m_csr;
++	int m_irq;
++};
++
++DECLARE_DEVICE_TYPE(PCCARD_NE2000, ne2000_pccard_device)
++
++#endif // MAME_BUS_PCCARD_NE2000PCC_H
+diff --git a/src/devices/bus/pccard/pb_cfcard.cpp b/src/devices/bus/pccard/pb_cfcard.cpp
+new file mode 100644
+index 00000000..079295c7
+--- /dev/null
++++ b/src/devices/bus/pccard/pb_cfcard.cpp
+@@ -0,0 +1,213 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++/*
++    CompactFlash card in passive PCMCIA adapter (PC Card ATA)
++
++    Register (CF specification, section "I/O Transfer Function", contiguous mode
++    with 16 bytes at any address; in memory mode same layout starting at 0):
++      0      Data (16 bit)          8/9  Data (duplicate even/odd)
++      1      Error / Features       D    Error / Features (duplicate)
++      2..7   Sector count .. Command  E    Alt. Status / Device Control
++                                     F    Drive address
++    Configuration registers in attribute memory starting at 0x200: COR, CSR, PRR.
++    The index in COR selects the mode: 0 = memory, otherwise I/O; in I/O mode, the
++    ATA interrupt goes to the socket as IREQ.
++*/
++
++#include "emu.h"
++#include "pb_cfcard.h"
++
++DEFINE_DEVICE_TYPE(PCCARD_PB_CF, pb_cfcard_device, "pb_cfcard", "CompactFlash card in PC Card adapter")
++
++pb_cfcard_device::pb_cfcard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock)
++	: cf_device_base(mconfig, PCCARD_PB_CF, tag, owner, clock)
++	, device_pccard_interface(mconfig, *this)
++	, m_cor(0), m_csr(0), m_prr(0), m_ata_irq(0)
++{
++}
++
++void pb_cfcard_device::device_start()
++{
++	cf_device_base::device_start();
++
++	// CIS like commercial CF cards (bytes are in attribute memory at even addresses)
++	m_cis = {
++		CISTPL_DEVICE, 0x03, 0xd9, 0x01, 0xff,                  // Function memory, 250 ns, 2 KB
++		CISTPL_VERS_1, 0x12, 0x04, 0x01,
++			'P', 'B', '1', '4', '0', '0', 0x00,
++			'C', 'F', ' ', 'C', 'A', 'R', 'D', 0x00, 0xff,
++		CISTPL_MANFID, 0x04, 0x45, 0x00, 0x01, 0x04,            // Manufacturer 0x0045, Card 0x0401
++		CISTPL_FUNCID, 0x02, 0x04, 0x01,                        // Hard disk, POST
++		CISTPL_FUNCE, 0x02, 0x01, 0x01,                         // Disk interface: PC Card ATA
++		CISTPL_CONFIG, 0x05, 0x01, 0x03, 0x00, 0x02, 0x0f,      // Last index 3, Registers from 0x200, COR/CSR/PRR/SCR
++		// Index 0: Memory mode (standard)
++		CISTPL_CFTABLE_ENTRY, 0x05, 0xc0, 0xc0, 0x20, 0x08, 0x00,  // Memory: Length 0x0008 x 256 = 2 KB
++		// Index 1: I/O, 16 bytes at any address, 8/16 bit, level IRQ
++		CISTPL_CFTABLE_ENTRY, 0x07, 0xc1, 0x41, 0x18, 0x64, 0x30, 0xff, 0xff,
++		// Index 2: Primary I/O 0x1f0-0x1f7 / 0x3f6-0x3f7
++		CISTPL_CFTABLE_ENTRY, 0x0c, 0xc2, 0x41, 0x18, 0xea, 0x61, 0xf0, 0x01, 0x07, 0xf6, 0x03, 0x01, 0xee,
++		// Index 3: Secondary I/O 0x170-0x177 / 0x376-0x377
++		CISTPL_CFTABLE_ENTRY, 0x0c, 0xc3, 0x41, 0x18, 0xea, 0x61, 0x70, 0x01, 0x07, 0x76, 0x03, 0x01, 0xee,
++		CISTPL_END, 0xff
++	};
++	m_cis.resize(0x100, 0xff);
++
++	save_item(NAME(m_cor));
++	save_item(NAME(m_csr));
++	save_item(NAME(m_prr));
++	save_item(NAME(m_ata_irq));
++
++	m_cd1_cb(0);   // Card inserted (CD active low)
++	m_cd2_cb(0);
++}
++
++void pb_cfcard_device::device_reset()
++{
++	cf_device_base::device_reset();
++	m_cor = 0;
++	m_csr = 0;
++	m_prr = 0x2e;
++	update_ireq();
++}
++
++void pb_cfcard_device::ide_build_identify_device()
++{
++	cf_device_base::ide_build_identify_device();
++	m_identify_buffer[0] = 0x848a;  // CompactFlash signature
++}
++
++void pb_cfcard_device::set_irq_out(int state)
++{
++	m_ata_irq = state ? 1 : 0;
++	if (m_ata_irq) m_csr |= 0x02; else m_csr &= ~0x02;   // CSR Interrupt
++	update_ireq();
++}
++
++void pb_cfcard_device::update_ireq()
++{
++	// Interrupt only in I/O mode (index != 0) and as long as the card does not block it via CSR
++	m_ireq_cb(((m_cor & 0x3f) != 0) && m_ata_irq && !(m_csr & 0x04) ? 1 : 0);
++}
++
++// Task File byte registers in CF order (port = byte address in 16-byte window)
++uint8_t pb_cfcard_device::reg_read8(unsigned port)
++{
++	PAIR16 d; d.w = 0xffff;
++	switch (port & 0x0f)
++	{
++	case 0x0: case 0x8: command_r(0, d, 0x00ff); return d.b.l;
++	case 0x1: case 0x9: command_r(0, d, 0xff00); return d.b.h;
++	case 0xd: command_r(1, d, 0x00ff); return d.b.l;
++	case 0xe: control_r(6, d, 0x00ff); return d.b.l;
++	case 0xf: control_r(7, d, 0x00ff); return d.b.l;
++	case 0xa: case 0xb: case 0xc: return 0xff;
++	default: command_r(port & 7, d, 0x00ff); return d.b.l;
++	}
++}
++
++void pb_cfcard_device::reg_write8(unsigned port, uint8_t data)
++{
++	switch (port & 0x0f)
++	{
++	case 0x0: case 0x8: command_w(0, data, 0x00ff); break;
++	case 0x1: case 0x9: command_w(0, uint16_t(data) << 8, 0xff00); break;
++	case 0xd: command_w(1, data, 0x00ff); break;
++	case 0xe: control_w(6, data, 0x00ff); break;
++	case 0xf: case 0xa: case 0xb: case 0xc: break;
++	default: command_w(port & 7, data, 0x00ff); break;
++	}
++}
++
++uint16_t pb_cfcard_device::regs_read(offs_t offset, uint16_t mem_mask)
++{
++	const unsigned port = (offset << 1) & 0x0f;
++	// 16-bit access to the data register (0 or duplicate 8): one ATA data word
++	if ((port == 0 || port == 8) && mem_mask == 0xffff)
++	{
++		PAIR16 d; d.w = 0xffff;
++		command_r(0, d, 0xffff);
++		return d.w;
++	}
++	uint16_t r = 0xffff;
++	if (ACCESSING_BITS_0_7) r = (r & 0xff00) | reg_read8(port);
++	if (ACCESSING_BITS_8_15) r = (r & 0x00ff) | (uint16_t(reg_read8(port + 1)) << 8);
++	return r;
++}
++
++void pb_cfcard_device::regs_write(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	const unsigned port = (offset << 1) & 0x0f;
++	if ((port == 0 || port == 8) && mem_mask == 0xffff)
++	{
++		command_w(0, data, 0xffff);
++		return;
++	}
++	if (ACCESSING_BITS_0_7) reg_write8(port, data & 0xff);
++	if (ACCESSING_BITS_8_15) reg_write8(port + 1, data >> 8);
++}
++
++uint16_t pb_cfcard_device::read_memory(offs_t offset, uint16_t mem_mask)
++{
++	return (offset < 0x400) ? regs_read(offset, mem_mask) : 0xffff;
++}
++
++void pb_cfcard_device::write_memory(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	if (offset < 0x400)
++		regs_write(offset, data, mem_mask);
++}
++
++uint16_t pb_cfcard_device::read_io(offs_t offset, uint16_t mem_mask)
++{
++	if ((m_cor & 0x3f) == 0)
++		return 0xffff;   // not in I/O mode
++	return regs_read(offset, mem_mask);
++}
++
++void pb_cfcard_device::write_io(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	if ((m_cor & 0x3f) != 0)
++		regs_write(offset, data, mem_mask);
++}
++
++uint16_t pb_cfcard_device::read_reg(offs_t offset, uint16_t mem_mask)
++{
++	// offset = word address in attribute memory; only even bytes are valid
++	switch (offset)
++	{
++	case 0x200 / 2: return 0xff00 | m_cor;
++	case 0x202 / 2: return 0xff00 | m_csr;
++	case 0x204 / 2: return 0xff00 | m_prr;
++	case 0x206 / 2: return 0xff00;           // Socket and Copy Register
++	}
++	if (offset < m_cis.size())
++		return 0xff00 | m_cis[offset];
++	return 0xffff;
++}
++
++void pb_cfcard_device::write_reg(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	if (!ACCESSING_BITS_0_7)
++		return;
++	switch (offset)
++	{
++	case 0x200 / 2:
++		if (data & 0x80)
++		{
++			// SRESET: reset card, return to memory mode
++			cf_device_base::device_reset();
++			m_cor = 0;
++		}
++		else
++			m_cor = data & 0x7f;
++		update_ireq();
++		break;
++	case 0x202 / 2:
++		m_csr = (m_csr & 0x02) | (data & 0x6c);
++		update_ireq();
++		break;
++	case 0x204 / 2:
++		m_prr = (m_prr & 0x0f) | (data & 0xf0);
++		break;
++	}
++}
+diff --git a/src/devices/bus/pccard/pb_cfcard.h b/src/devices/bus/pccard/pb_cfcard.h
+new file mode 100644
+index 00000000..3bf333df
+--- /dev/null
++++ b/src/devices/bus/pccard/pb_cfcard.h
+@@ -0,0 +1,53 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++#ifndef MAME_BUS_PCCARD_PB_CFCARD_H
++#define MAME_BUS_PCCARD_PB_CFCARD_H
++
++#pragma once
++
++#include "pccard.h"
++#include "machine/atastorage.h"
++
++// CompactFlash card in passive PCMCIA adapter (PC Card ATA, like a real CF card):
++// Memory and I/O mode, in I/O mode with interrupt (IREQ). Unlike ata_flash_pccard
++// with configuration entries in CIS, so that operating systems (NetBSD wdc_pcmcia) set them up.
++class pb_cfcard_device : public cf_device_base, public device_pccard_interface
++{
++public:
++	pb_cfcard_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
++
++	virtual uint16_t read_memory(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_memory(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual uint16_t read_reg(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++
++protected:
++	virtual void device_start() override ATTR_COLD;
++	virtual void device_reset() override ATTR_COLD;
++
++	// device_ata_hle_interface
++	virtual void ide_build_identify_device() override;
++	virtual void set_irq_out(int state) override;
++	virtual void set_dmarq_out(int state) override { }
++	virtual void set_dasp_out(int state) override { }
++	virtual void set_pdiag_out(int state) override { }
++
++private:
++	uint8_t reg_read8(unsigned port);
++	void reg_write8(unsigned port, uint8_t data);
++	uint16_t regs_read(offs_t offset, uint16_t mem_mask);
++	void regs_write(offs_t offset, uint16_t data, uint16_t mem_mask);
++	void update_ireq();
++
++	std::vector<uint8_t> m_cis;
++	uint8_t m_cor;      // Configuration Option Register (Index, SRESET, LevlREQ)
++	uint8_t m_csr;      // Configuration and Status Register
++	uint8_t m_prr;      // Pin Replacement Register
++	int m_ata_irq;
++};
++
++DECLARE_DEVICE_TYPE(PCCARD_PB_CF, pb_cfcard_device)
++
++#endif // MAME_BUS_PCCARD_PB_CFCARD_H
+diff --git a/src/devices/bus/pccard/pccard.cpp b/src/devices/bus/pccard/pccard.cpp
+index f90d0151..8f82d48d 100644
+--- a/src/devices/bus/pccard/pccard.cpp
++++ b/src/devices/bus/pccard/pccard.cpp
+@@ -12,7 +12,8 @@ device_pccard_interface::device_pccard_interface(const machine_config &mconfig,
+ 	m_cd2_cb(*this),
+ 	m_bvd1_cb(*this),
+ 	m_bvd2_cb(*this),
+-	m_wp_cb(*this)
++	m_wp_cb(*this),
++	m_ireq_cb(*this)
+ {
+ }
+ 
+@@ -59,6 +60,7 @@ void pccard_slot_device::device_config_complete()
+ 		m_dev->bvd1().set(*this, FUNC(pccard_slot_device::update_bvd1));
+ 		m_dev->bvd2().set(*this, FUNC(pccard_slot_device::update_bvd2));
+ 		m_dev->wp().set(*this, FUNC(pccard_slot_device::update_wp));
++		m_dev->ireq().set(*this, FUNC(pccard_slot_device::update_ireq));
+ 	}
+ }
+ 
+@@ -94,6 +96,25 @@ void pccard_slot_device::write_reg(offs_t offset, uint16_t data, uint16_t mem_ma
+ 		m_dev->write_reg(offset, data, mem_mask);
+ }
+ 
++uint16_t pccard_slot_device::read_io(offs_t offset, uint16_t mem_mask)
++{
++	if (m_dev)
++		return m_dev->read_io(offset, mem_mask);
++	else
++		return 0xffff;
++}
++
++void pccard_slot_device::write_io(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	if (m_dev)
++		m_dev->write_io(offset, data, mem_mask);
++}
++
++void pccard_slot_device::update_ireq(int state)
++{
++	m_ireq_cb(state);
++}
++
+ void pccard_slot_device::update_cd1(int state)
+ {
+ 	m_cd1_cb(state);
+diff --git a/src/devices/bus/pccard/pccard.h b/src/devices/bus/pccard/pccard.h
+index 3c302ab0..8aff46ae 100644
+--- a/src/devices/bus/pccard/pccard.h
++++ b/src/devices/bus/pccard/pccard.h
+@@ -18,6 +18,10 @@ public:
+ 	virtual void write_memory(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+ 	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0);
+ 
++	// I/O space (IORD/IOWR); default: same decoding as common memory
++	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) { return read_memory(offset, mem_mask); }
++	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) { write_memory(offset, data, mem_mask); }
++
+ 	// 16-bit byte swapped trampolines
+ 	uint16_t read_memory_swap(offs_t offset, uint16_t mem_mask = 0xffff) { return swapendian_int16(read_memory(offset, swapendian_int16(mem_mask))); }
+ 	uint16_t read_reg_swap(offs_t offset, uint16_t mem_mask = 0xffff) { return swapendian_int16(read_reg(offset, swapendian_int16(mem_mask))); }
+@@ -35,6 +39,7 @@ public:
+ 	auto bvd1() { return m_bvd1_cb.bind(); }
+ 	auto bvd2() { return m_bvd2_cb.bind(); }
+ 	auto wp() { return m_wp_cb.bind(); }
++	auto ireq() { return m_ireq_cb.bind(); }   // card interrupt request (I/O mode), active high
+ 
+ protected:
+ 	device_pccard_interface(const machine_config &mconfig, device_t &device);
+@@ -76,6 +81,7 @@ protected:
+ 	devcb_write_line m_bvd1_cb;
+ 	devcb_write_line m_bvd2_cb;
+ 	devcb_write_line m_wp_cb;
++	devcb_write_line m_ireq_cb;
+ };
+ 
+ class pccard_slot_device :
+@@ -97,6 +103,9 @@ public:
+ 	virtual uint16_t read_reg(offs_t offset, uint16_t mem_mask = ~0) override;
+ 	virtual void write_memory(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
+ 	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) override;
++	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	bool present() const { return m_dev != nullptr; }
+ 
+ protected:
+ 	virtual void device_config_complete() override;
+@@ -107,6 +116,7 @@ protected:
+ 	void update_bvd1(int state);
+ 	void update_bvd2(int state);
+ 	void update_wp(int state);
++	void update_ireq(int state);
+ 
+ 	device_pccard_interface *m_dev;
+ };
+diff --git a/src/devices/cpu/powerpc/ppc.h b/src/devices/cpu/powerpc/ppc.h
+index e48c38dc..711ff8e4 100644
+--- a/src/devices/cpu/powerpc/ppc.h
++++ b/src/devices/cpu/powerpc/ppc.h
+@@ -656,7 +656,12 @@ protected:
+ 		uint32_t checkfirst; // first of this block's entry checks in m_entry_checks
+ 		uint32_t checkcount; // number of entry checks the block was generated with
+ 	};
+-	std::unordered_map<uint64_t, reuse_entry> m_reuse_cache; // key = (mode << 32) | pc
++	std::unordered_map<uint64_t, reuse_entry> m_reuse_cache; // key = reuse_key(mode, pc, physpc)
++	static constexpr uint64_t reuse_key(uint8_t mode, offs_t pc, offs_t physpc)
++	{
++		// mode: 8 bits, physical page: 20 bits, effective pc: 32 bits
++		return (uint64_t(mode) << 52) | (uint64_t((physpc >> 12) & 0xfffff) << 32) | pc;
++	}
+ 	uint64_t m_last_reuse = ~uint64_t(0);                    // key handed back by the last compile, if it was a reuse
+ 
+ 	bool reuse_entry_checks(uint32_t first, uint32_t count);
+diff --git a/src/devices/cpu/powerpc/ppccom.cpp b/src/devices/cpu/powerpc/ppccom.cpp
+index cdf5115e..f67baa53 100644
+--- a/src/devices/cpu/powerpc/ppccom.cpp
++++ b/src/devices/cpu/powerpc/ppccom.cpp
+@@ -2254,6 +2254,23 @@ void ppc_device::ppccom_execute_tlbl()
+ 		}
+ 	}
+ 
++	// A supervisor BAT takes precedence over the TLB.  If one covers this page, the entry must not grant
++	// supervisor access, or a kernel access through the BAT would use the user page (NetBSD keeps the
++	// user's segment registers loaded in the kernel and maps RAM 1:1 with a supervisor-only BAT).
++	{
++		int const batbase = isitlb ? SPROEA_IBAT0U : SPROEA_DBAT0U;
++		for (int batnum = 0; batnum < 4; batnum++)
++		{
++			uint32_t const upper = m_core->spr[batbase + 2 * batnum];
++			uint32_t const mask = (~upper << 15) & 0xfffe0000;
++			if ((upper & 0x02) && ((address & mask) == (upper & mask)))
++			{
++				flags &= ~vtlb_entry(FETCH_ALLOWED | READ_ALLOWED | WRITE_ALLOWED);
++				break;
++			}
++		}
++	}
++
+ 	// The VTLB has a single entry per effective page, so the instruction and data TLB entries for a page
+ 	// share it.  Keep the other TLB's permissions when it already maps the page to the same physical page;
+ 	// otherwise the new translation takes over and the other TLB simply misses again.
+diff --git a/src/devices/cpu/powerpc/ppcdrc.cpp b/src/devices/cpu/powerpc/ppcdrc.cpp
+index 8b34caef..5edd5079 100644
+--- a/src/devices/cpu/powerpc/ppcdrc.cpp
++++ b/src/devices/cpu/powerpc/ppcdrc.cpp
+@@ -501,7 +501,7 @@ void ppc_device::code_compile_block(uint8_t mode, offs_t pc)
+ 	auto profile = g_profiler.start(PROFILER_DRC_COMPILE);
+ 
+ 	// get a description of this sequence
+-	desclist = m_drcfe->describe_code(pc, (mode & MODE_LITTLE_ENDIAN) != 0);
++	desclist = m_drcfe->describe_code(pc, (mode & MODE_LITTLE_ENDIAN) != 0, (mode & MODE_USER) != 0);
+ 	if (m_drcuml.logging() || m_drcuml.logging_native())
+ 		log_opcode_desc(desclist, 0);
+ 
+@@ -515,7 +515,10 @@ void ppc_device::code_compile_block(uint8_t mode, offs_t pc)
+ 		desclast = desc;
+ 	}
+ 
+-	const uint64_t reusekey = (uint64_t(mode) << 32) | pc;
++	// The physical page is part of the key: processes run different code at the
++	// same effective address, and with only (mode, pc) each context switch would
++	// overwrite the other process's entry and force a full recompile.
++	const uint64_t reusekey = (desclist != nullptr) ? reuse_key(mode, pc, desclist->physpc) : ~uint64_t(0);
+ 
+ 	// A reused block has to make forward progress.  If the previous compile handed this
+ 	// same block back and we are being asked for it again, it exited straight to the
+@@ -4172,7 +4175,8 @@ bool ppc_device::generate_instruction_1f(drcuml_block &block, compiler_state *co
+ 		case 0x216:  // LWBRX
+ 			UML_ADD(block, I0, R32Z(G_RA(op)), R32(G_RB(op)));                          // add     i0,ra,rb
+ 			UML_MAPVAR(block, MAPVAR_DSISR, DSISR_IDX(op));                                 // mapvar  dsisr,DSISR_IDX(op)
+-			UML_CALLH(block, *m_read32align[m_core->mode]);             // callh   read32align
++			// 603/604 handle misaligned byte-reversed loads in hardware (no alignment exception)
++			UML_CALLH(block, (m_cap & PPCCAP_MISALIGNED) ? *m_read32[m_core->mode] : *m_read32align[m_core->mode]);
+ 			UML_BSWAP(block, R32(G_RD(op)), I0);                                        // bswap   rd,i0
+ 			generate_update_cycles(block, compiler, desc->pc + 4, true);           // <update cycles>
+ 			return true;
+diff --git a/src/devices/cpu/powerpc/ppcfe.cpp b/src/devices/cpu/powerpc/ppcfe.cpp
+index e093df11..9d0389f1 100644
+--- a/src/devices/cpu/powerpc/ppcfe.cpp
++++ b/src/devices/cpu/powerpc/ppcfe.cpp
+@@ -199,8 +199,9 @@ ppc_device::frontend::~frontend()
+ {
+ }
+ 
+-ppc_device::opcode_desc const *ppc_device::frontend::describe_code(offs_t startpc, bool little_endian)
++ppc_device::opcode_desc const *ppc_device::frontend::describe_code(offs_t startpc, bool little_endian, bool user)
+ {
++	m_user_fetch = user;
+ 	return do_describe_code(
+ 			[this, little_endian] (opcode_desc &desc, opcode_desc const *prev) { return describe(desc, prev, little_endian); },
+ 			startpc);
+@@ -217,7 +218,9 @@ bool ppc_device::frontend::describe(opcode_desc &desc, const opcode_desc *prev,
+ 	int regnum;
+ 
+ 	// compute the physical PC
+-	if (m_ppc.ppccom_translate_address_internal(TR_FETCH, false, desc.physpc) > 1)
++	// User-mode code must be fetched through the user translation: a supervisor-only
++	// BAT (e.g. NetBSD's 1:1 map of low RAM) must not apply to it.
++	if (m_ppc.ppccom_translate_address_internal(m_user_fetch ? TR_UFETCH : TR_FETCH, false, desc.physpc) > 1)
+ 	{
+ 		// uh-oh: a page fault; leave the description empty and just if this is the first instruction, leave it empty and
+ 		// mark as needing to validate; otherwise, just end the sequence here
+diff --git a/src/devices/cpu/powerpc/ppcfe.h b/src/devices/cpu/powerpc/ppcfe.h
+index 8006278f..10a368c5 100644
+--- a/src/devices/cpu/powerpc/ppcfe.h
++++ b/src/devices/cpu/powerpc/ppcfe.h
+@@ -155,7 +155,7 @@ public:
+ 	frontend(ppc_device &ppc, uint32_t window_start, uint32_t window_end, uint32_t max_sequence);
+ 	~frontend();
+ 
+-	opcode_desc const *describe_code(offs_t startpc, bool little_endian);
++	opcode_desc const *describe_code(offs_t startpc, bool little_endian, bool user = false);
+ 
+ protected:
+ 	bool describe(opcode_desc &desc, const opcode_desc *prev, bool little_endian);
+@@ -175,6 +175,7 @@ protected:
+ 
+ 	// internal state
+ 	ppc_device &m_ppc;
++	bool m_user_fetch = false;	// block is compiled for MSR[PR] = 1: translate fetches as user accesses
+ };
+ 
+ #endif // MAME_CPU_POWERPC_PPCFE_H
+diff --git a/src/emu/divtlb.cpp b/src/emu/divtlb.cpp
+index e354da51..d00e8804 100644
+--- a/src/emu/divtlb.cpp
++++ b/src/emu/divtlb.cpp
+@@ -36,6 +36,7 @@ device_vtlb_interface::device_vtlb_interface(const machine_config &mconfig, devi
+ 		m_fixed(0),
+ 		m_saved(true),
+ 		m_dynindex(0),
++		m_dynused(0),
+ 		m_pageshift(0),
+ 		m_addrwidth(0),
+ 		m_table_base(nullptr)
+@@ -91,6 +92,7 @@ void device_vtlb_interface::interface_pre_start()
+ 
+ 	// allocate the entry array
+ 	m_live.resize(m_fixed + m_dynamic);
++	m_dynused = m_dynamic;
+ 	memset(&m_live[0], 0, m_live.size()*sizeof(m_live[0]));
+ 
+ 	// allocate the lookup table
+@@ -148,6 +150,8 @@ void device_vtlb_interface::interface_pre_reset()
+ 
+ void device_vtlb_interface::interface_post_load()
+ {
++	// restored entries may lie anywhere in the dynamic range
++	m_dynused = m_dynamic;
+ 	if (!m_saved)
+ 	{
+ 		vtlb_flush_dynamic();
+@@ -191,6 +195,8 @@ bool device_vtlb_interface::vtlb_fill(offs_t address, offs_t taddress, int inten
+ 		int liveindex = m_dynindex;
+ 
+ 		m_dynindex = (m_dynindex + 1) % m_dynamic;
++		if (liveindex >= m_dynused)
++			m_dynused = liveindex + 1;
+ 
+ 		// If an entry already exists at this index, free it
+ 		if (m_live[liveindex] != 0)
+@@ -213,10 +219,15 @@ bool device_vtlb_interface::vtlb_fill(offs_t address, offs_t taddress, int inten
+ #endif
+ 	}
+ 
+-	// otherwise, ensure that different intentions do not produce different addresses
++	// a different intention may translate to a different page (PowerPC: a
++	// supervisor-only BAT overlaying a user page); then keep only the new one,
++	// the other intentions refill on their next access
++	else if ((entry >> m_pageshift) != (taddress >> m_pageshift))
++	{
++		entry = (entry & FLAG_FIXED) | ((taddress >> m_pageshift) << m_pageshift) | FLAG_VALID;
++	}
+ 	else
+ 	{
+-		assert((entry >> m_pageshift) == (taddress >> m_pageshift));
+ 		assert(entry & FLAG_VALID);
+ 
+ #if PRINTF_TLB
+@@ -299,6 +310,8 @@ void device_vtlb_interface::vtlb_dynload(u32 index, offs_t address, vtlb_entry v
+ 	int liveindex = m_dynindex;
+ 
+ 	m_dynindex = (m_dynindex + 1) % m_dynamic;
++	if (liveindex >= m_dynused)
++		m_dynused = liveindex + 1;
+ 
+ 	// is entry already live?
+ 	if (!(entry & FLAG_VALID))
+@@ -335,14 +348,18 @@ void device_vtlb_interface::vtlb_flush_dynamic()
+ 	osd_printf_debug("vtlb_flush_dynamic\n");
+ #endif
+ 
+-	// loop over live entries and release them from the table
+-	for (int liveindex = 0; liveindex < m_dynamic; liveindex++)
++	// loop over live entries and release them from the table; only the
++	// entries filled since the last flush can be live (they are handed out
++	// in order from index 0 again afterwards)
++	for (int liveindex = 0; liveindex < m_dynused; liveindex++)
+ 		if (m_live[liveindex] != 0)
+ 		{
+ 			offs_t tableindex = m_live[liveindex] - 1;
+ 			m_table[tableindex] = 0;
+ 			m_live[liveindex] = 0;
+ 		}
++	m_dynused = 0;
++	m_dynindex = 0;
+ }
+ 
+ 
+diff --git a/src/emu/divtlb.h b/src/emu/divtlb.h
+index bbe33e96..d6a52744 100644
+--- a/src/emu/divtlb.h
++++ b/src/emu/divtlb.h
+@@ -79,6 +79,7 @@ private:
+ 	int                 m_fixed;            // number of fixed entries
+ 	bool                m_saved;            // the table goes in save states
+ 	int                 m_dynindex;         // index of next dynamic entry
++	int                 m_dynused;          // dynamic entries possibly live (high-water mark since last flush)
+ 	int                 m_pageshift;        // bits to shift to get page index
+ 	int                 m_addrwidth;        // logical address bus width
+ 	std::vector<offs_t> m_live;             // array of live entries by table index
+diff --git a/src/mame/apple/ecsc.cpp b/src/mame/apple/ecsc.cpp
+new file mode 100644
+index 00000000..367c262e
+--- /dev/null
++++ b/src/mame/apple/ecsc.cpp
+@@ -0,0 +1,367 @@
++// license:BSD-3-Clause
++// copyright-holders:R. Belmont, pb1400 project
++/*
++    Apple Enhanced Color Screen Controller (ECSC) video
++    Emulation by R. Belmont, extended for the pb1400 project
++
++    The ECSC is the CSC's successor; it keeps the register interface and adds
++    SVGA timings (800x600 here, the PowerBook 1400 panel) and 1MB of VRAM.
++
++    References:
++    https://github.com/elliotnunn/supermario/blob/master/base/SuperMarioProj.1994-02-09/Internal/Asm/HardwarePrivateEqu.a#L1220
++    https://github.com/elliotnunn/supermario/tree/master/base/SuperMarioProj.1994-02-09/DeclData/DeclVideo/CSC
++*/
++
++#include "emu.h"
++#include "ecsc.h"
++
++#include "endianness.h"
++
++DEFINE_DEVICE_TYPE(ECSC, ecsc_device, "appleecsc", "Apple Enhanced Color Screen Controller video")
++
++namespace {
++
++static constexpr u8 ECSC_PANEL_ID        = 0x02;
++static constexpr u8 ECSC_PANEL_SETUP     = 0x08;
++static constexpr u8 ECSC_DISPLAY_FORMAT  = 0x12;
++static constexpr u8 ECSC_DISPLAY_STATUS  = 0x14;
++static constexpr u8 ECSC_ADDR_REG_W      = 0x40;
++static constexpr u8 ECSC_DATA_REG        = 0x42;
++static constexpr u8 ECSC_ADDR_REG_R      = 0x46;
++
++static constexpr u8 ECSC_DISPSTAT_IRQ_ENABLE = 0;
++static constexpr u8 ECSC_DISPSTAT_IRQ        = 1;
++
++static constexpr u8 ECSC_PANELSETUP_COLOR    = 2;
++static constexpr u8 ECSC_PANELSETUP_ENABLED  = 3;
++
++// the panel is 800x600; rowbytes per line for each of the supported depths
++static constexpr int ECSC_WIDTH          = 800;
++static constexpr int ECSC_HEIGHT         = 600;
++static constexpr int ECSC_ROWBYTES_1BPP  = 100;
++static constexpr int ECSC_ROWBYTES_2BPP  = 200;
++static constexpr int ECSC_ROWBYTES_4BPP  = 400;
++static constexpr int ECSC_ROWBYTES_8BPP  = 800;
++static constexpr int ECSC_ROWBYTES_16BPP = 1600;
++
++} // anonymous namespace
++
++void ecsc_device::map(address_map & map)
++{
++	map(0x00f20000, 0x00f2007f).rw(FUNC(ecsc_device::ecsc_r), FUNC(ecsc_device::ecsc_w));
++	map(0x10000000, 0x10ffffff).rw(FUNC(ecsc_device::vram_r), FUNC(ecsc_device::vram_w));
++}
++
++ecsc_device::ecsc_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock) :
++	device_t(mconfig, ECSC, tag, owner, clock),
++	m_screen(*this, "screen"),
++	m_palette(*this, "palette"),
++	m_irq(*this),
++	m_ecsc_panel_id(0),
++	m_pal_idx(0),
++	m_pmu_blank_display(true),
++	m_enabled_at_reset(false)
++{
++	std::fill(std::begin(m_ecsc_regs), std::end(m_ecsc_regs), 0);
++}
++
++void ecsc_device::device_start()
++{
++	m_vram = std::make_unique<u32[]>(0x40000);
++
++	save_item(NAME(m_ecsc_regs));
++	save_item(NAME(m_pal_idx));
++	save_item(NAME(m_pmu_blank_display));
++	save_pointer(NAME(m_vram), 0x40000);
++}
++
++void ecsc_device::device_add_mconfig(machine_config &config)
++{
++	PALETTE(config, m_palette).set_entries(256);
++
++	SCREEN(config, m_screen);
++	m_screen->set_raw(40000000, 1056, 0, 800, 628, 0, 600);
++	m_screen->set_screen_update(FUNC(ecsc_device::screen_update_ecsc));
++	m_screen->screen_vblank().set(FUNC(ecsc_device::ecsc_irq_w));
++}
++
++void ecsc_device::device_reset()
++{
++	// without firmware to bring the chip up, the caller can ask for a display
++	// that is already displaying content: 8bpp with the Macintosh grayscale ramp
++	if (!m_enabled_at_reset)
++	{
++		return;
++	}
++
++	m_ecsc_regs[ECSC_PANEL_SETUP] = 1 << ECSC_PANELSETUP_ENABLED;
++	m_ecsc_regs[ECSC_DISPLAY_FORMAT] = 3; // 8bpp
++	for (int i = 0; i < 256; i++)
++	{
++		m_palette->set_pen_red_level(i, 255 - i);
++		m_palette->set_pen_green_level(i, 255 - i);
++		m_palette->set_pen_blue_level(i, 255 - i);
++	}
++}
++
++// Image size: 800x600 is the panel of the 1400 (NetBSD direct boot); the ROM driver only knows 640x480/640x400 at startup
++// (depending on panel ID) and then draws with correspondingly shorter lines.
++void ecsc_device::set_geometry(int width, int height)
++{
++	m_width = width;
++	m_height = height;
++	if (m_screen->started())
++	{
++		rectangle const visarea(0, width - 1, 0, height - 1);
++		m_screen->configure(width + 256, height + 28, visarea, m_screen->frame_period());
++	}
++}
++
++void ecsc_device::set_panel_id(int panel_id)
++{
++	m_ecsc_panel_id = panel_id;
++}
++
++u8 ecsc_device::ecsc_r(offs_t offset)
++{
++	if (offset == ECSC_PANEL_ID)
++	{
++		return m_ecsc_panel_id;
++	}
++	else if (offset == ECSC_DATA_REG)
++	{
++		u8 component = 0;
++		switch (m_pal_idx)
++		{
++		case 0:
++			component = m_palette->pen_color(m_ecsc_regs[ECSC_ADDR_REG_R]).r();
++			break;
++		case 1:
++			component = m_palette->pen_color(m_ecsc_regs[ECSC_ADDR_REG_R]).g();
++			break;
++		case 2:
++			component = m_palette->pen_color(m_ecsc_regs[ECSC_ADDR_REG_R]).b();
++			break;
++		}
++		m_pal_idx++;
++		if (m_pal_idx == 3)
++		{
++			m_pal_idx = 0;
++			m_ecsc_regs[ECSC_ADDR_REG_R]++;
++		}
++
++		return component;
++	}
++
++	return m_ecsc_regs[offset];
++}
++
++void ecsc_device::ecsc_w(offs_t offset, u8 data)
++{
++	switch (offset)
++	{
++	case ECSC_DISPLAY_STATUS:
++		if (BIT(data, ECSC_DISPSTAT_IRQ))
++		{
++			m_irq(CLEAR_LINE);
++			data = m_ecsc_regs[offset] & ~(1 << ECSC_DISPSTAT_IRQ);
++		}
++		break;
++
++	case ECSC_DISPLAY_FORMAT:
++		// if this is a monochrome panel, set up the palette correctly for the mode
++		if (!BIT(m_ecsc_regs[ECSC_PANEL_SETUP], ECSC_PANELSETUP_COLOR))
++		{
++			switch (data)
++			{
++				case 0:
++					m_palette->set_pen_color(0, rgb_t(255, 255, 255));
++					m_palette->set_pen_color(0x80, rgb_t(0, 0, 0));
++					break;
++
++				case 1:
++					m_palette->set_pen_color(0, rgb_t(255, 255, 255));
++					m_palette->set_pen_color(0x40, rgb_t(192, 192, 192));
++					m_palette->set_pen_color(0x80, rgb_t(64, 64, 64));
++					m_palette->set_pen_color(0xc0, rgb_t(0, 0, 0));
++					break;
++
++				case 2:
++					for (int i = 15; i >= 0; i--)
++					{
++						m_palette->set_pen_red_level(i<<4, (15 - i) << 4);
++						m_palette->set_pen_green_level(i<<4, (15 - i) << 4);
++						m_palette->set_pen_blue_level(i<<4, (15 - i) << 4);
++					}
++					break;
++
++				case 3:
++					for (int i = 255; i >= 0; i--)
++					{
++						m_palette->set_pen_red_level(i, 255 - i);
++						m_palette->set_pen_green_level(i, 255 - i);
++						m_palette->set_pen_blue_level(i, 255 - i);
++					}
++					break;
++			}
++		}
++		break;
++
++	case ECSC_ADDR_REG_W: // write CLUT index
++		m_pal_idx = 0;
++		break;
++
++	case ECSC_DATA_REG:
++		switch (m_pal_idx)
++		{
++			case 0:
++				m_palette->set_pen_red_level(m_ecsc_regs[ECSC_ADDR_REG_W], data);
++				break;
++			case 1:
++				m_palette->set_pen_green_level(m_ecsc_regs[ECSC_ADDR_REG_W], data);
++				break;
++			case 2:
++				m_palette->set_pen_blue_level(m_ecsc_regs[ECSC_ADDR_REG_W], data);
++				break;
++		}
++		m_pal_idx++;
++		if (m_pal_idx == 3)
++		{
++			m_pal_idx = 0;
++			m_ecsc_regs[ECSC_ADDR_REG_W]++;
++		}
++		break;
++
++	case ECSC_ADDR_REG_R: // read CLUT index
++		m_pal_idx = 0;
++		break;
++	}
++
++	m_ecsc_regs[offset] = data;
++}
++
++void ecsc_device::ecsc_irq_w(int state)
++{
++	if (state == ASSERT_LINE)
++	{
++		m_ecsc_regs[ECSC_DISPLAY_STATUS] |= (1 << ECSC_DISPSTAT_IRQ);
++		if (BIT(m_ecsc_regs[ECSC_DISPLAY_STATUS], ECSC_DISPSTAT_IRQ_ENABLE))
++		{
++			m_irq(ASSERT_LINE);
++		}
++	}
++}
++
++u32 ecsc_device::screen_update_ecsc(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
++{
++	// is the display enabled?
++	if (!BIT(m_ecsc_regs[ECSC_PANEL_SETUP], ECSC_PANELSETUP_ENABLED))
++	{
++		bitmap.fill(0xf, cliprect);
++		return 0;
++	}
++
++	const auto vram8 = util::big_endian_cast<u8 const>(&m_vram[0]);
++	const auto vram16 = util::big_endian_cast<u16 const>(&m_vram[0]);
++	const pen_t *pens = m_palette->pens();
++
++	switch (m_ecsc_regs[ECSC_DISPLAY_FORMAT])
++	{
++		case 0: // 1bpp
++		{
++			for (int y = 0; y < m_height; y++)
++			{
++				u32 *scanline = &bitmap.pix(y);
++				for (int x = 0; x < m_width; x += 8)
++				{
++					u8 const pixels = vram8[(y * (m_width * 1 / 8)) + (x / 8)];
++
++					*scanline++ = pens[pixels & 0x80];
++					*scanline++ = pens[(pixels << 1) & 0x80];
++					*scanline++ = pens[(pixels << 2) & 0x80];
++					*scanline++ = pens[(pixels << 3) & 0x80];
++					*scanline++ = pens[(pixels << 4) & 0x80];
++					*scanline++ = pens[(pixels << 5) & 0x80];
++					*scanline++ = pens[(pixels << 6) & 0x80];
++					*scanline++ = pens[(pixels << 7) & 0x80];
++				}
++			}
++		}
++		break;
++
++		case 1: // 2bpp
++		{
++			for (int y = 0; y < m_height; y++)
++			{
++				u32 *scanline = &bitmap.pix(y);
++				for (int x = 0; x < m_width / 4; x++)
++				{
++					u8 const pixels = vram8[(y * (m_width * 2 / 8)) + x];
++
++					*scanline++ = pens[(pixels & 0xc0)];
++					*scanline++ = pens[((pixels << 2) & 0xc0)];
++					*scanline++ = pens[((pixels << 4) & 0xc0)];
++					*scanline++ = pens[((pixels << 6) & 0xc0)];
++				}
++			}
++		}
++		break;
++
++		case 2: // 4bpp
++		{
++			for (int y = 0; y < m_height; y++)
++			{
++				u32 *scanline = &bitmap.pix(y);
++
++				for (int x = 0; x < m_width / 2; x++)
++				{
++					u8 const pixels = vram8[(y * (m_width * 4 / 8)) + x];
++					*scanline++ = pens[(pixels & 0xf0)];
++					*scanline++ = pens[((pixels << 4) & 0xf0)];
++				}
++			}
++		}
++		break;
++
++		case 3: // 8bpp
++		{
++			for (int y = 0; y < m_height; y++)
++			{
++				u32 *scanline = &bitmap.pix(y);
++
++				for (int x = 0; x < m_width; x++)
++				{
++					u8 const pixels = vram8[(y * (m_width * 8 / 8)) + x];
++					*scanline++ = pens[pixels];
++				}
++			}
++		}
++		break;
++
++		case 4: // 16bpp
++			{
++				for (int y = 0; y < m_height; y++)
++				{
++					u32 *scanline = &bitmap.pix(y);
++					for (int x = 0; x < m_width; x++)
++					{
++						u16 const pixels = vram16[(y * ((m_width * 16 / 8) / 2)) + x];
++						*scanline++ = rgb_t(((pixels >> 10) & 0x1f) << 3, ((pixels >> 5) & 0x1f) << 3, (pixels & 0x1f) << 3);
++					}
++				}
++			}
++			break;
++	}
++
++	return 0;
++}
++
++u32 ecsc_device::vram_r(offs_t offset)
++{
++	return m_vram[offset & 0x3ffff];
++}
++
++void ecsc_device::vram_w(offs_t offset, u32 data, u32 mem_mask)
++{
++	COMBINE_DATA(&m_vram[offset & 0x3ffff]);
++}
+diff --git a/src/mame/apple/ecsc.h b/src/mame/apple/ecsc.h
+new file mode 100644
+index 00000000..82a2e99a
+--- /dev/null
++++ b/src/mame/apple/ecsc.h
+@@ -0,0 +1,59 @@
++// license:BSD-3-Clause
++// copyright-holders:R. Belmont, pb1400 project
++
++#ifndef MAME_APPLE_ECSC_H
++#define MAME_APPLE_ECSC_H
++
++#pragma once
++
++#include "emupal.h"
++#include "screen.h"
++
++class ecsc_device : public device_t
++{
++public:
++	ecsc_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
++	virtual ~ecsc_device() = default;
++
++	auto write_irq() { return m_irq.bind(); }
++
++	void map(address_map &map) ATTR_COLD;
++
++	void set_panel_id(int panel_id);
++	void set_geometry(int width, int height);
++	void set_pmu_blank(bool blank) { m_pmu_blank_display = blank; }
++	void set_enabled_at_reset(bool on) { m_enabled_at_reset = on; }
++
++protected:
++	// device_t overrides
++	virtual void device_start() override ATTR_COLD;
++	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
++	virtual void device_reset() override ATTR_COLD;
++
++private:
++	required_device<screen_device> m_screen;
++	required_device<palette_device> m_palette;
++	devcb_write_line m_irq;
++
++	std::unique_ptr<u32[]> m_vram;
++
++	u8 m_ecsc_regs[0x50];
++	u8 m_ecsc_panel_id;
++	int m_width = 800, m_height = 600;
++	int m_pal_idx;
++	bool m_pmu_blank_display;
++	bool m_enabled_at_reset;
++
++	u32 screen_update_ecsc(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
++
++	u8 ecsc_r(offs_t offset);
++	void ecsc_w(offs_t offset, u8 data);
++	void ecsc_irq_w(int state);
++
++	u32 vram_r(offs_t offset);
++	void vram_w(offs_t offset, u32 data, u32 mem_mask);
++};
++
++DECLARE_DEVICE_TYPE(ECSC, ecsc_device)
++
++#endif  /* MAME_APPLE_ECSC_H */
+diff --git a/src/mame/apple/macpb1400.cpp b/src/mame/apple/macpb1400.cpp
+new file mode 100644
+index 00000000..70962d5c
+--- /dev/null
++++ b/src/mame/apple/macpb1400.cpp
+@@ -0,0 +1,1031 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++/****************************************************************************
++
++    macpb1400.cpp
++    Apple PowerBook 1400 ("M2" family: PowerBook 5300/1400/2300, without Open Firmware)
++
++    PowerPC 603e @ 117/133/166 MHz, processor bus 33.33 MHz
++    PBX     memory controller + bridge to the 68030-like I/O bus
++    Whitney VIA1, Pseudo-VIA2, SWIM II, interrupt prioritization, sound DMA
++    Combo   SCC 85C30 + NCR 53C80 (SCSI)
++    Baboon  IDE (internal + expansion bay), PC-Card decoder
++    TREX    PCMCIA, 2 sockets (register model based on trex.c, see pb_trex.cpp)
++    ECSC    LCD controller, 1 MB VRAM at 0x60000000, 800x600x8
++    Singer  Sound codec (not yet emulated)
++    PG&E    68HC05 power manager (HLE at protocol level with ADB keyboard and trackpad, see pb_pmu.cpp)
++
++    Address map and interrupt layout: docs/HARDWARE.md of the pb1400 project
++    (from the Apple Developer Note and the device tree of the Linux nubus-pmac port).
++
++    Boot without Mac ROM ("direct boot"):
++        mamepb1400 macpb1400 -quik netbsd.elf
++    The ELF is loaded as by BootX: MMU off, r3 = 'BooX', r4 = boot_infos,
++    r5 = 0. If a real ROM (pb1400.rom, 4 MB) is in the ROM path, the ROM starts instead.
++
++****************************************************************************/
++
++#include "emu.h"
++
++#include "ecsc.h"
++#include "sound/asc.h"
++#include "speaker.h"
++#include "pb_pmu.h"
++#include "pb_trex.h"
++#include "macscsi.h"
++
++#include "bus/ata/ataintf.h"
++#include "bus/ata/hdd.h"
++#include "bus/ata/atapicdr.h"
++#include "bus/nscsi/devices.h"
++#include "bus/rs232/rs232.h"
++#include "cpu/powerpc/ppc.h"
++#include "imagedev/snapquik.h"
++#include "machine/6522via.h"
++#include "machine/ncr5380.h"
++#include "machine/nscsi_bus.h"
++#include "machine/ram.h"
++#include "machine/z80scc.h"
++
++#include "multibyte.h"
++
++#define LOG_IRQ     (1U << 1)
++#define LOG_UNMAP   (1U << 2)
++#define LOG_BOOT    (1U << 3)
++#define VERBOSE     (LOG_BOOT | LOG_UNMAP)
++#include "logmacro.h"
++
++namespace {
++
++constexpr u32 IO_CLOCK   = 31'334'400;     // C32M like with the 68k Macs
++constexpr u32 BUS_CLOCK  = 33'333'333;
++
++// boot_infos from BootX (Version 5), all fields 32 Bit big endian
++constexpr u32 BOOTX_MAGIC        = 0x426f6f58;    // 'BooX'
++constexpr u32 BI_VERSION         = 0x000;
++constexpr u32 BI_COMPAT          = 0x004;
++constexpr u32 BI_LOGDISPBASE     = 0x008;
++constexpr u32 BI_MACHINEID       = 0x00c;
++constexpr u32 BI_ARCH            = 0x010;
++constexpr u32 BI_DISPRECT        = 0x01c;         // 4 words: left, top, right, bottom
++constexpr u32 BI_DISPDEPTH       = 0x02c;
++constexpr u32 BI_DISPBASE        = 0x030;
++constexpr u32 BI_DISPROWBYTES    = 0x034;
++constexpr u32 BI_PARAMSOFS       = 0x048;
++constexpr u32 BI_MEMMAP          = 0x04c;         // 26 x (phys, size)
++constexpr u32 BI_MEMMAPSIZE      = 0x11c;
++constexpr u32 BI_FBSIZE          = 0x120;
++constexpr u32 BI_TOTALSIZE       = 0x124;
++constexpr u32 BI_STRUCTSIZE      = 0x128;
++
++constexpr u32 MACHID_POWERBOOK1400 = 310;
++constexpr u32 BOOT_ARCH_NUBUS            = 0x02;
++constexpr u32 BOOT_ARCH_NUBUS_POWERBOOK  = 0x40;
++
++// Interrupt levels on M2-ICR (68k autovector levels)
++constexpr int IPL_VIA1 = 1;
++constexpr int IPL_VIA2 = 2;
++constexpr int IPL_SCC  = 4;
++constexpr int IPL_NMI  = 7;
++
++// Pseudo-VIA2: IFR bits (Linux numbers 16..22)
++constexpr u8 V2_SCSI_DRQ = 0x01;   // 0x10
++constexpr u8 V2_SLOTS    = 0x02;   // 0x11  some slot interrupt (details in ANH)
++constexpr u8 V2_SCSI_IRQ = 0x08;   // 0x13
++constexpr u8 V2_ASC      = 0x10;   // 0x14  Sound (like Mac II: ASC interrupt on VIA2 CB1)
++constexpr u8 V2_SWIM     = 0x20;   // 0x15
++
++// Pseudo-VIA2 Port A (ANH, active low): Slot bits (Linux numbers 24..30)
++constexpr u8 SLOT_TREX   = 0x01;   // 0x18
++constexpr u8 SLOT_VBL    = 0x02;   // 0x19
++constexpr u8 SLOT_BABOON = 0x08;   // 0x1b
++constexpr u8 SLOT_VIDEO  = 0x20;   // 0x1d  Video output card
++
++// Baboon flag byte (Linux numbers 32..34)
++constexpr u8 BAB_IDE     = 0x02;   // 0x21  IDE0 internal
++constexpr u8 BAB_IDE1    = 0x01;   // 0x20  IDE1 expansion bay (CD)
++
++class macpb1400_state : public driver_device
++{
++public:
++	macpb1400_state(const machine_config &mconfig, device_type type, const char *tag) :
++		driver_device(mconfig, type, tag),
++		m_maincpu(*this, "maincpu"),
++		m_ram(*this, RAM_TAG),
++		m_via1(*this, "via1"),
++		m_scc(*this, "scc"),
++		m_ncr5380(*this, "ncr5380"),
++		m_scsihelp(*this, "scsihelp"),
++		m_ata(*this, "ata"),
++		m_bay(*this, "bay"),
++		m_ecsc(*this, "ecsc"),
++		m_easc(*this, "easc"),
++		m_trex(*this, "trex"),
++		m_pmu(*this, "pmu"),
++		m_rom(*this, "bootrom"),
++		// Line states: zero here instead of in machine_start, because the devices
++		// report their levels already in their device_start (before machine_start).
++		m_ipl_pending(0), m_via2_ifr(0), m_slot_pending(0), m_baboon_flags(0)
++	{
++	}
++
++	void macpb1400(machine_config &config) ATTR_COLD;
++
++protected:
++	virtual void machine_start() override ATTR_COLD;
++	virtual void machine_reset() override ATTR_COLD;
++
++private:
++	required_device<ppc603e_device> m_maincpu;
++	required_device<ram_device> m_ram;
++	required_device<via6522_device> m_via1;
++	required_device<z80scc_device> m_scc;
++	required_device<ncr53c80_device> m_ncr5380;
++	required_device<mac_scsi_helper_device> m_scsihelp;
++	required_device<ata_interface_device> m_ata;
++	required_device<ata_interface_device> m_bay;   // second IDE bus in the expansion bay (0x50f1a080)
++	required_device<ecsc_device> m_ecsc;
++	required_device<asc_easc_device> m_easc;
++	void asc_irq(int state);
++	required_device<pb_trex_device> m_trex;
++	required_device<pb_pmu_device> m_pmu;
++	int m_pmu_ack = 1;
++	u16 m_machine_id = 0x0a07;   // Machine ID, see id_r
++	required_region_ptr<u64> m_rom;
++
++	// Interrupt state
++	u8 m_ipl_pending;           // Bitmask of pending levels (1 << ipl)
++	u8 m_icr;                   // last read/written ICR
++	u8 m_icr_mask = 0;          // ICR bits 3-5: Mask level (the ROM writes the current level there)
++	void update_irq_line();
++	u8 m_via2_ifr, m_via2_ier;  // Pseudo-VIA2
++	u8 m_slot_pending;          // active-high internally, inverted externally (ANH)
++	u8 m_baboon_flags;
++	u8 m_via2_ddrb = 0;
++	u16 m_baboon_ctl = 0;
++	bool m_via2_log = false;   // PB_VIA2_LOG=1   // RBV: Slot enable, Port B direction
++	u8 m_via1_pb;
++	u8 m_via2_pb = 0xff;  // Pseudo-VIA2 Port B: PB1 = TACK (input), PB2 = TREQ (output), like 68k PowerBooks
++	bool m_rom_present;
++
++	void pb1400_map(address_map &map) ATTR_COLD;
++
++	// Interrupts
++	void set_ipl(int ipl, int state);
++	void update_via2();
++	void via1_irq(int state);
++	void scc_irq(int state);
++	void scsi_irq(int state);
++	void scsi_drq(int state);
++	void ata_irq(int state);
++	void vbl_irq(int state);
++	void trex_irq(int state);
++	u8 icr_r();
++	void icr_w(u8 data);
++
++	u8 via2_r(offs_t offset);
++	void update_pmu_req();
++	void via2_w(offs_t offset, u8 data);
++
++	u8 via1_r(offs_t offset);
++	void via1_w(offs_t offset, u8 data);
++	u8 via1_in_a();
++	u8 via1_in_b();
++	void via1_out_a(u8 data);
++	void via1_out_b(u8 data);
++	void via_sync();
++
++	u8 scsi_r(offs_t offset);
++	void scsi_w(offs_t offset, u8 data);
++	u32 scsi_pdma_r(offs_t offset, u32 mem_mask);
++	void scsi_pdma_w(offs_t offset, u32 data, u32 mem_mask);
++
++	u32 ata_data_r(offs_t offset, u32 mem_mask);
++	void ata_data_w(offs_t offset, u32 data, u32 mem_mask);
++	u32 bay_data_r(offs_t offset, u32 mem_mask);
++	void bay_data_w(offs_t offset, u32 data, u32 mem_mask);
++	void bay_irq(int state);
++	u8 baboon_r(offs_t offset);
++	void baboon_w(offs_t offset, u8 data);
++
++	u8 unmapped_r(offs_t offset);
++	u8 singer_r(offs_t offset);
++	u32 id_r(offs_t offset);
++	u32 pbx_r(offs_t offset);
++	void pbx_w(offs_t offset, u32 data, u32 mem_mask);
++	u32 m_pbx[0x40]{};
++	// RAM banks behind the PBX: base in the RAM device and size (power of two, max 16 MB)
++	u32 m_bank_base[8]{}, m_bank_size[8]{};
++	int m_banks = 0;
++	void pbx_map_linear();
++	void pbx_remap();
++	// ROM start debugging: PB_TRACE68=<68k-address> samples the 68k PC (r24) at 20 kHz and
++	// outputs the last different PCs when the address is reached (default: error path 0x4011103a)
++	memory_passthrough_handler m_ata_tap_w, m_ata_tap_r;
++	emu_timer *m_trace_timer = nullptr;
++	u32 m_trace_target = 0, m_trace[64]{}, m_trace_skip_from = 0, m_trace_skip_to = 0;   // PB_TRACE68_SKIP=from:to
++	int m_trace_pos = 0, m_trace_count = 1;   // PB_TRACE68_COUNT: output only on the n-th hit
++	bool m_trace_inside = false;
++	double m_trace_from = 0;      // PB_TRACE68_FROM: consider target only from this time (s)
++	u32 m_trace_width = 0xf;
++	bool m_trace_ticks = false;  // PB_TRACE68_TICKS=1: trigger when ticks (0x16a) roll over (restart)
++	u32 m_trace_ticks_prev = 0;   // PB_TRACE68_WIDTH: target range (mask of lower bits)
++	TIMER_CALLBACK_MEMBER(trace68);
++	void singer_w(offs_t offset, u8 data);
++	void unmapped_w(offs_t offset, u8 data);
++
++	DECLARE_QUICKLOAD_LOAD_MEMBER(quickload_cb);
++};
++
++// ---------------------------------------------------------------------------
++// Start / Reset
++
++void macpb1400_state::machine_start()
++{
++	// Like all other Apple-PPC drivers: without STRICT_VERIFY the DRC only checks the first
++	// instruction against memory when entering a block. NetBSD loads new code under memory pressure
++	// into reusable pages; identical function prologues would then allow stale code to run
++	// (random memory corruption, panics only under load).
++	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
++
++	// Split RAM into banks: 8 MB each (board + PC Card, 8 banks = 64 MB maximum); remainder in powers of two
++	// 48 MB = 6 x 8 MB.
++	{
++		u32 rest = m_ram->size(), base = 0;
++		m_banks = 0;
++		while (rest >= 0x200000 && m_banks < 8)
++		{
++			u32 sz = 0x800000;
++			while (sz > rest) sz >>= 1;
++			m_bank_base[m_banks] = base;
++			m_bank_size[m_banks] = sz;
++			base += sz; rest -= sz; m_banks++;
++		}
++	}
++	pbx_map_linear();
++	// Debugging: PB_ATA_LOG=1 logs all accesses to the IDE registers (Baboon 0x50f1a000..0ff)
++	m_via2_log = getenv("PB_VIA2_LOG") != nullptr;
++	if (getenv("PB_ATA_LOG"))
++	{
++		address_space &sp = m_maincpu->space(AS_PROGRAM);
++		m_ata_tap_w = sp.install_write_tap(0x50f1a000, 0x50f1a0ff, "ata_log_w",
++			[this](offs_t a, u64 &d, u64 m) { osd_printf_info("ATA W %.4f %08x %016x %016x pc %08x r24 %08x\n", machine().time().as_double(), a, d, m, u32(m_maincpu->pc()), u32(m_maincpu->state_int(PPC_R24))); });
++		m_ata_tap_r = sp.install_read_tap(0x50f1a000, 0x50f1a0ff, "ata_log_r",
++			[this](offs_t a, u64 &d, u64 m) { osd_printf_info("ATA R %.4f %08x %016x %016x pc %08x r24 %08x\n", machine().time().as_double(), a, d, m, u32(m_maincpu->pc()), u32(m_maincpu->state_int(PPC_R24))); });
++	}
++	if (const char *z = getenv("PB_TRACE68"))
++	{
++		m_trace_target = strtoul(z, nullptr, 0);
++		if (m_trace_target < 2) m_trace_target = 0x4011103a;
++		m_trace_ticks = getenv("PB_TRACE68_TICKS") != nullptr;
++		if (const char *t = getenv("PB_TRACE68_FROM"))
++			m_trace_from = atof(t);
++		if (const char *b = getenv("PB_TRACE68_WIDTH"))
++			m_trace_width = strtoul(b, nullptr, 0);
++		if (const char *n = getenv("PB_TRACE68_COUNT"))
++			m_trace_count = std::max(1, atoi(n));
++		if (const char *o = getenv("PB_TRACE68_SKIP"))
++		{
++			char *e;
++			m_trace_skip_from = strtoul(o, &e, 0);
++			m_trace_skip_to = *e == ':' ? strtoul(e + 1, nullptr, 0) : 0;
++		}
++		m_trace_timer = timer_alloc(FUNC(macpb1400_state::trace68), this);
++		m_trace_timer->adjust(attotime::from_hz(20000), 0, attotime::from_hz(20000));
++	}
++	machine().save().register_postload(save_prepost_delegate(FUNC(macpb1400_state::pbx_remap), this));
++
++	// Without ROM image: place an infinite loop at the reset vector,
++	// until the direct start (Quickload) takes over.
++	m_rom_present = false;
++	for (u32 i = 0; i < 0x400000 / 8; i++)
++		if (m_rom[i] != 0xffffffffffffffffULL) { m_rom_present = true; break; }
++	// With direct start (-quik), the real ROM must not run ahead: it reprograms every second until
++	// the Quickload PBX, PMU (firmware loading), and MMU, and NetBSD finds the devices configured incorrectly.
++	quickload_image_device *quik = subdevice<quickload_image_device>("quickload");
++	if (const char *k = getenv("PB_MACHINE_ID"))
++		m_machine_id = strtoul(k, nullptr, 0);
++	// Expansion bay: with a device on the bay bus, the PMU reports an ATA module (ID 3), otherwise empty (7)
++	m_pmu->set_bay_id((m_bay->slot(0).dev() || m_bay->slot(1).dev()) ? 3 : 7);
++	const bool direkt = quik && quik->exists();
++	if (!m_rom_present || direkt)
++	{
++		// 0xfff00100 is in the 4-MB window 0xffc00000.. at offset 0x300100
++		// 64-bit word 0x300100/8, upper half-word = address 0x...100
++		m_rom[0x300100 / 8] = u64(0x48000000) << 32 | 0x48000000;   // b .
++		LOGMASKED(LOG_BOOT, "%s: waiting for direct start (-quik)\n", m_rom_present ? "Direct start" : "no ROM");
++	}
++	else
++	{
++		// ROM start: as a PowerBook 1400 (0x0a07), the screen driver sets up 800x600, as a Duo 2300
++		// (0x0904) 640x480 (rowBytes 80 at 1 bit/pixel, measured via the GDevice chain).
++		if (m_machine_id == 0x0904)
++			m_ecsc->set_geometry(640, 480);
++	}
++
++	save_item(NAME(m_ipl_pending));
++	save_item(NAME(m_icr));
++	save_item(NAME(m_icr_mask));
++	save_item(NAME(m_via2_ifr));
++	save_item(NAME(m_via2_ier));
++	save_item(NAME(m_slot_pending));
++	save_item(NAME(m_baboon_flags));
++	save_item(NAME(m_baboon_ctl));
++	save_item(NAME(m_via2_ddrb));
++	save_item(NAME(m_via1_pb));
++	save_item(NAME(m_via2_pb));
++	save_item(NAME(m_pbx));
++}
++
++void macpb1400_state::machine_reset()
++{
++	// The line states (m_ipl_pending, m_slot_pending, m_baboon_flags)
++	// report the devices in their own reset, which runs before this one; they
++	// clearing them here would mean, e.g. the TREX line (card inserted) permanently
++	// because the device only reports changes.
++	m_icr = 0;
++	m_icr_mask = 0;
++	m_via2_ier = 0;
++	m_via1_pb = 0xff;
++	update_via2();
++	update_irq_line();
++}
++
++// ---------------------------------------------------------------------------
++// Interrupts: Whitney prioritizes in 68k style, PBX reports via the ICR.
++// Line to CPU = any pending level (level-triggered).
++
++void macpb1400_state::set_ipl(int ipl, int state)
++{
++	const u8 bit = 1 << ipl;
++	const u8 old = m_ipl_pending;
++	if (state)
++		m_ipl_pending |= bit;
++	else
++		m_ipl_pending &= ~bit;
++	if (old != m_ipl_pending)
++	{
++		LOGMASKED(LOG_IRQ, "IPL mask %02x\n", m_ipl_pending);
++		update_irq_line();
++	}
++}
++
++// Line to CPU only if the highest pending level is above the mask level in the ICR
++// (68k style; the ROM's nanokernel sets the mask to the currently handled level).
++void macpb1400_state::update_irq_line()
++{
++	int level = 0;
++	for (int i = 7; i > 0; i--)
++		if (BIT(m_ipl_pending, i)) { level = i; break; }
++	m_maincpu->set_input_line(PPC_IRQ, level > m_icr_mask ? ASSERT_LINE : CLEAR_LINE);
++}
++
++u8 macpb1400_state::icr_r()
++{
++	u8 level = 0;
++	for (int i = 7; i > 0; i--)
++		if (BIT(m_ipl_pending, i)) { level = i; break; }
++	m_icr = level ? (0x80 | level) : 0;
++	return m_icr;
++}
++
++void macpb1400_state::icr_w(u8 data)
++{
++	// 0x80 = Acknowledge. The sources are level-triggered; if still asserted afterwards
++	// afterwards, the line stays asserted.
++	m_icr = data;
++	m_icr_mask = (data >> 3) & 7;
++	update_irq_line();
++}
++
++void macpb1400_state::update_via2()
++{
++	if (m_baboon_flags)
++		m_slot_pending |= SLOT_BABOON;
++	else
++		m_slot_pending &= ~SLOT_BABOON;
++
++	if (m_slot_pending)
++		m_via2_ifr |= V2_SLOTS;
++	else
++		m_via2_ifr &= ~V2_SLOTS;
++
++	set_ipl(IPL_VIA2, (m_via2_ifr & m_via2_ier & 0x7f) != 0);
++}
++
++void macpb1400_state::via1_irq(int state) { set_ipl(IPL_VIA1, state); }
++void macpb1400_state::scc_irq(int state)  { set_ipl(IPL_SCC, state); }
++
++void macpb1400_state::asc_irq(int state)
++{
++	if (state) m_via2_ifr |= V2_ASC; else m_via2_ifr &= ~V2_ASC;
++	update_via2();
++}
++
++void macpb1400_state::scsi_irq(int state)
++{
++	if (state) m_via2_ifr |= V2_SCSI_IRQ; else m_via2_ifr &= ~V2_SCSI_IRQ;
++	update_via2();
++}
++
++void macpb1400_state::scsi_drq(int state)
++{
++	m_scsihelp->drq_w(state);
++	if (state) m_via2_ifr |= V2_SCSI_DRQ; else m_via2_ifr &= ~V2_SCSI_DRQ;
++	update_via2();
++}
++
++void macpb1400_state::ata_irq(int state)
++{
++	if (state) m_baboon_flags |= BAB_IDE; else m_baboon_flags &= ~BAB_IDE;
++	update_via2();
++}
++
++void macpb1400_state::bay_irq(int state)
++{
++	if (state) m_baboon_flags |= BAB_IDE1; else m_baboon_flags &= ~BAB_IDE1;
++	update_via2();
++}
++
++void macpb1400_state::vbl_irq(int state)
++{
++	if (state) m_slot_pending |= SLOT_VBL; else m_slot_pending &= ~SLOT_VBL;
++	update_via2();
++}
++
++void macpb1400_state::trex_irq(int state)
++{
++	if (state) m_slot_pending |= SLOT_TREX; else m_slot_pending &= ~SLOT_TREX;
++	update_via2();
++}
++
++// PMU request (TREQ, active low): the ROM uses VIA2 PB2 (real wiring), the
++// previous NetBSD driver uses VIA1 PB4. Low on either line is considered a request.
++void macpb1400_state::update_pmu_req()
++{
++	static const bool log = getenv("PB_REQ_LOG") != nullptr;
++	if (log)
++		osd_printf_info("REQ via1pb=%02x via2pb=%02x -> %d r24=%08x\n", m_via1_pb, m_via2_pb,
++			BIT(m_via1_pb, 4) & BIT(m_via2_pb, 2), u32(m_maincpu->state_int(PPC_R24)));
++	m_pmu->req_w(BIT(m_via1_pb, 4) & BIT(m_via2_pb, 2));
++}
++
++// Pseudo-VIA2 at 0x50f02000, register step 0x200 like VIA1
++// Pseudo-VIA2 like a real VIA: Register = address bits A9-A12, lower bits are ignored
++// (the ROM writes IER via $1c13 and reads IFR via $1a03, slot flags via $1e00; 68k 0x402b0,
++// Slot-Verteiler 0x47b64). Port B: PMU-Handshake PB1 TACK (Eingang), PB2 TREQ (Ausgang).
++// Port A (Register 1/15): Slot interrupts active low, bit 0 TREX, 1 VBL, 3 Baboon, 5 Video.
++u8 macpb1400_state::via2_r(offs_t offset)
++{
++	switch ((offset >> 9) & 0xf)
++	{
++		case 0:
++			return (m_via2_pb & ~0x02) | (m_pmu_ack ? 0x02 : 0);
++		case 1:
++		case 15:
++			return ~m_slot_pending;
++		case 2:
++			return m_via2_ddrb;
++		case 13:
++		{
++			u8 v = m_via2_ifr & 0x7f;
++			if (v & m_via2_ier) v |= 0x80;
++			return v;
++		}
++		case 14:
++			return m_via2_ier | 0x80;
++		default:
++			return 0;
++	}
++}
++
++void macpb1400_state::via2_w(offs_t offset, u8 data)
++{
++	if (m_via2_log && (offset & 0x1ff))
++		osd_printf_info("VIA2 W %.4f %04x = %02x (pc %08x r24 %08x)\n", machine().time().as_double(), offset, data,
++			u32(m_maincpu->pc()), u32(m_maincpu->state_int(PPC_R24)));
++	switch ((offset >> 9) & 0xf)
++	{
++		case 0:
++			// In the RBV scheme, there are own registers at +$10 (rMonP), +$12 (rSIER), +$13 (rIER); the ROM
++			// describes them in the 1400 configuration (decoder entry $34, 68k 0x1ad10). Port B only at +0,
++			// otherwise TREQ (PB2) would be lost and the PMU would interpret the shift register as an instruction byte.
++			if (offset & 0x1ff)
++				break;
++			m_via2_pb = data;
++			update_pmu_req();
++			break;
++		case 2:
++			m_via2_ddrb = data;
++			break;
++		case 13:    // IFR: Sources are level-sensitive, writing has no effect
++			break;
++		case 14:
++			if (data & 0x80)
++				m_via2_ier |= data & 0x7f;
++			else
++				m_via2_ier &= ~data;
++			update_via2();
++			break;
++		default:
++			break;
++	}
++}
++
++// ---------------------------------------------------------------------------
++// VIA1
++
++void macpb1400_state::via_sync()
++{
++	// like macpdm: latch access to the VIA clock (783 kHz)
++	const u64 cycle = m_maincpu->total_cycles();
++	const u64 via_cycle = cycle * m_via1->clock() / m_maincpu->clock();
++	const u64 main_cycle = (via_cycle * 2 + 3) * m_maincpu->clock() / (2 * m_via1->clock()) + 1;
++	m_maincpu->adjust_icount(-int(main_cycle - cycle));
++}
++
++u8 macpb1400_state::via1_r(offs_t offset)
++{
++	if (!machine().side_effects_disabled())
++		via_sync();
++	return m_via1->read((offset >> 9) & 0xf);
++}
++
++void macpb1400_state::via1_w(offs_t offset, u8 data)
++{
++	via_sync();
++	m_via1->write((offset >> 9) & 0xf, data);
++}
++
++u8 macpb1400_state::via1_in_a()
++{
++	return 0xff;
++}
++
++u8 macpb1400_state::via1_in_b()
++{
++	// PB3 = PMU acknowledgment (TACK, active low)
++	return (m_via1_pb & ~0x08) | (m_pmu_ack ? 0x08 : 0);
++}
++
++void macpb1400_state::via1_out_a(u8 data)
++{
++}
++
++void macpb1400_state::via1_out_b(u8 data)
++{
++	m_via1_pb = data;
++	update_pmu_req();
++}
++
++// ---------------------------------------------------------------------------
++// SCSI (53C80): Registers at 0x50f10000 with step 0x10, pseudo-DMA at 0x50f06000 and 0x50f12000
++
++u8 macpb1400_state::scsi_r(offs_t offset)
++{
++	return m_scsihelp->read_wrapper(false, (offset >> 4) & 7);
++}
++
++void macpb1400_state::scsi_w(offs_t offset, u8 data)
++{
++	m_scsihelp->write_wrapper(false, (offset >> 4) & 7, data);
++}
++
++u32 macpb1400_state::scsi_pdma_r(offs_t offset, u32 mem_mask)
++{
++	u32 v = 0;
++	for (int sh = 24; sh >= 0; sh -= 8)
++		if ((mem_mask >> sh) & 0xff)
++			v |= u32(m_scsihelp->read_wrapper(true, 6)) << sh;
++	return v;
++}
++
++void macpb1400_state::scsi_pdma_w(offs_t offset, u32 data, u32 mem_mask)
++{
++	for (int sh = 24; sh >= 0; sh -= 8)
++		if ((mem_mask >> sh) & 0xff)
++			m_scsihelp->write_wrapper(true, 0, (data >> sh) & 0xff);
++}
++
++// ---------------------------------------------------------------------------
++// Baboon (IDE). Register with step 4, 16 bits in the upper half-word, byte-swapped
++// (like PowerBook 150/190, NetBSD mac68k wdc_obio).
++
++u32 macpb1400_state::ata_data_r(offs_t offset, u32 mem_mask)
++{
++	u32 v = 0;
++	if (ACCESSING_BITS_16_31)
++		v |= u32(m_ata->cs0_swap_r(0)) << 16;
++	if (ACCESSING_BITS_0_15)
++		v |= m_ata->cs0_swap_r(0);
++	return v;
++}
++
++void macpb1400_state::ata_data_w(offs_t offset, u32 data, u32 mem_mask)
++{
++	if (ACCESSING_BITS_16_31)
++		m_ata->cs0_swap_w(0, data >> 16);
++	if (ACCESSING_BITS_0_15)
++		m_ata->cs0_swap_w(0, data & 0xffff);
++}
++
++u32 macpb1400_state::bay_data_r(offs_t offset, u32 mem_mask)
++{
++	u32 v = 0;
++	if (ACCESSING_BITS_16_31)
++		v |= u32(m_bay->cs0_swap_r(0)) << 16;
++	if (ACCESSING_BITS_0_15)
++		v |= m_bay->cs0_swap_r(0);
++	return v;
++}
++
++void macpb1400_state::bay_data_w(offs_t offset, u32 data, u32 mem_mask)
++{
++	if (ACCESSING_BITS_16_31)
++		m_bay->cs0_swap_w(0, data >> 16);
++	if (ACCESSING_BITS_0_15)
++		m_bay->cs0_swap_w(0, data & 0xffff);
++}
++
++// Baboon from 0x50f1a0d0: 0x00/01 control (16 bit; ROM "EnableBaboonATAControls" OR 0x10, 0x02 in),
++// 0x04/05 status (16 bit; ROM "CheckATAInt" 68k 0x400ae650: Bit 1 = IDE0 internal, Bit 0 = IDE1 socket),
++// 0x09 interrupt flags like Linux/NetBSD (same bits).
++u8 macpb1400_state::baboon_r(offs_t offset)
++{
++	switch (offset)
++	{
++		case 0: return m_baboon_ctl >> 8;
++		case 1: return m_baboon_ctl & 0xff;
++		case 5: return m_baboon_flags & 0x03;   // Bit 2 set: ROM disables the internal bus entirely (meaning unknown)
++		case 9: return m_baboon_flags;
++		default: return 0;
++	}
++}
++
++void macpb1400_state::baboon_w(offs_t offset, u8 data)
++{
++	if (offset == 0)
++		m_baboon_ctl = (m_baboon_ctl & 0x00ff) | (data << 8);
++	else if (offset == 1)
++		m_baboon_ctl = (m_baboon_ctl & 0xff00) | data;
++	if (offset == 9)
++	{
++		// Writing a 0 to a bit acknowledges it (like mac68k baboon); IDE is level-sensitive
++		update_via2();
++	}
++}
++
++// ---------------------------------------------------------------------------
++
++u8 macpb1400_state::unmapped_r(offs_t offset)
++{
++	if (!machine().side_effects_disabled())
++		LOGMASKED(LOG_UNMAP, "unmapped read: %08x\n", 0x50f00000 + offset);
++	return 0;
++}
++
++void macpb1400_state::unmapped_w(offs_t offset, u8 data)
++{
++	LOGMASKED(LOG_UNMAP, "unmapped write: %08x = %02x\n", 0x50f00000 + offset, data);
++}
++
++// Machine ID like in the PDM computers (macpdm.cpp id_r), but as two words:
++// 0x5ffffff8 = 0x5aa500xx (low byte), 0x5ffffffc = 0xa55a18xx (high byte).
++// The ROM uses this to select the ProductInfo set (table 0x4003f080, characteristic map +0x58 = 0x18hhll00..):
++//   0x0904 -> BoxFlag 0x76 = Gestalt 124 PowerBook Duo 2300 (no PC Card/socket, 640x480)
++//   0x0a06 -> 0x7a = 128 PowerBook 5300, 0x0a07 -> 0x130 = 310 PowerBook 1400, 0x0a05 -> 0x131 = 311
++// Only with 0x0a07 does Mac OS Card Services and the expansion bay start (feature word +0x28 = 0x1081).
++// PB_MACHINE_ID=0x.... overrides the identifier (attempts).
++u32 macpb1400_state::id_r(offs_t offset)
++{
++	return offset ? (0xa55a1800 | ((m_machine_id >> 8) & 0xff)) : (0x5aa50000 | (m_machine_id & 0xff));
++}
++
++// PBX memory controller at 0x50f80000 (register file only). Register 0, Bits 0/1: Bus clock
++// (0 = 25 MHz, Bit 1 = 40 MHz, Bit 0 = 33 MHz; 1400cs/133 runs at 33 MHz).
++u32 macpb1400_state::pbx_r(offs_t offset)
++{
++	u32 v = m_pbx[offset & 0x3f];
++	if (offset == 0)
++		v = (v & ~0x3U) | 0x1;
++	if (!machine().side_effects_disabled())
++		LOGMASKED(LOG_UNMAP, "PBX read: %08x -> %08x\n", 0x50f80000 + offset * 4, v);
++	return v;
++}
++
++void macpb1400_state::pbx_w(offs_t offset, u32 data, u32 mem_mask)
++{
++	const u32 alt = m_pbx[offset & 0x3f];
++	COMBINE_DATA(&m_pbx[offset & 0x3f]);
++	if (offset >= 4 && offset < 8 && m_pbx[offset] != alt)
++		pbx_remap();
++	LOGMASKED(LOG_UNMAP, "PBX written: %08x = %08x & %08x\n", 0x50f80000 + offset * 4, data, mem_mask);
++}
++
++TIMER_CALLBACK_MEMBER(macpb1400_state::trace68)
++{
++	if ((m_maincpu->pc() & 0xff000000) != 0x68000000)
++		return;
++	const u32 p = m_maincpu->state_int(PPC_R24);
++	if (p != m_trace[(m_trace_pos + 63) & 63] && !(p >= m_trace_skip_from && p < m_trace_skip_to))
++		m_trace[m_trace_pos++ & 63] = p;
++	bool drin = (p & ~m_trace_width) == (m_trace_target & ~m_trace_width);
++	if (m_trace_ticks)
++	{
++		const u32 t = m_maincpu->space(AS_PROGRAM).read_dword(0x16a);
++		drin = t + 100 < m_trace_ticks_prev;
++		m_trace_ticks_prev = t;
++	}
++	const bool neu = drin && !m_trace_inside && machine().time().as_double() >= m_trace_from;
++	m_trace_inside = drin;
++	if (neu && --m_trace_count > 0)
++		return;
++	if (neu)
++	{
++		std::string o = util::string_format("SPUR68 %.4f s:", machine().time().as_double());
++		for (int i = 0; i < 64; i++)
++			o += util::string_format(" %08x", m_trace[(m_trace_pos + i) & 63]);
++		osd_printf_info("%s\n", o);
++		std::string g;
++		for (int i = 8; i < 24; i++)
++			g += util::string_format(" r%d=%08x", i, u32(m_maincpu->state_int(PPC_R0 + i)));
++		osd_printf_info("SPUR68 Register:%s\n", g);
++		m_trace_timer->adjust(attotime::never);
++	}
++}
++
++// PBX side table: Register 0x10-0x1c, one nibble per 2-MB page of CPU addresses
++// 0-64 MB (lowest nibble = first page), value = bank number, 8 = empty. Within the bank, only
++// the lower address bits count (address modulo bank size) - the ROM uses this to measure the bank size.
++// Without ROM (direct boot), the linear mapping from startup remains.
++void macpb1400_state::pbx_map_linear()
++{
++	int page = 0;
++	for (int i = 0; i < 4; i++) m_pbx[4 + i] = 0x88888888;
++	for (int b = 0; b < m_banks; b++)
++		for (u32 o = 0; o < m_bank_size[b]; o += 0x200000, page++)
++			m_pbx[4 + page / 8] = (m_pbx[4 + page / 8] & ~(0xfU << ((page & 7) * 4))) | (u32(b) << ((page & 7) * 4));
++	pbx_remap();
++}
++
++void macpb1400_state::pbx_remap()
++{
++	address_space &space = m_maincpu->space();
++	u8 *ram = m_ram->pointer();
++	for (int page = 0; page < 32; page++)
++	{
++		const offs_t start = page * 0x200000, end = start + 0x1fffff;
++		const u32 b = (m_pbx[4 + page / 8] >> ((page & 7) * 4)) & 0xf;
++		if (b < u32(m_banks))
++			space.install_ram(start, end, ram + m_bank_base[b] + (start & (m_bank_size[b] - 1)));
++		else
++			space.unmap_readwrite(start, end);
++	}
++}
++
++// Singer sound (Whitney) at 0x50f14000: Register layout like EASC (FIFO-RAM 0x000-0x7ff, which the
++// self-test describes and reads back; Version 0x800, Mode 0x801, Status 0x804, 0xf00-0xf4f).
++// Additionally, the ROM writes the startup gong as 16-bit samples to +0x1000/+0x1800: still discarded.
++u8 macpb1400_state::singer_r(offs_t offset)
++{
++	if (offset < 0x1000)
++		return m_easc->read(offset);
++	if (!machine().side_effects_disabled())
++		LOGMASKED(LOG_UNMAP, "Singer read: %08x\n", 0x50f14000 + offset);
++	return 0;
++}
++
++void macpb1400_state::singer_w(offs_t offset, u8 data)
++{
++	if (offset < 0x1000)
++		m_easc->write(offset, data);
++}
++
++void macpb1400_state::pb1400_map(address_map &map)
++{
++	// ROM: according to Developer Note 0x30000000-0x3fffffff; Reset vector 0xfff00100
++	map(0x30000000, 0x303fffff).rom().region("bootrom", 0).mirror(0x0fc00000);
++	// The ROM itself jumps to 0x40000000 + x (as with the NuBus PowerMacs, macpdm.cpp)
++	map(0x40000000, 0x403fffff).rom().region("bootrom", 0).mirror(0x0fc00000);
++	map(0xffc00000, 0xffffffff).rom().region("bootrom", 0);
++
++	// Whitney/I/O-Bus 0x50f00000-0x50f3ffff: log all unknown accesses
++	map(0x50f00000, 0x50f3ffff).rw(FUNC(macpb1400_state::unmapped_r), FUNC(macpb1400_state::unmapped_w));
++
++	map(0x50f00000, 0x50f01fff).rw(FUNC(macpb1400_state::via1_r), FUNC(macpb1400_state::via1_w));   // Register = A9-A12, lower bits don't matter
++	map(0x50f02000, 0x50f03fff).rw(FUNC(macpb1400_state::via2_r), FUNC(macpb1400_state::via2_w));
++	map(0x50f04000, 0x50f04007).rw(m_scc, FUNC(z80scc_device::dc_ab_r), FUNC(z80scc_device::dc_ab_w)).umask64(0xff00ff00ff00ff00);
++
++	map(0x50f06000, 0x50f07fff).rw(FUNC(macpb1400_state::scsi_pdma_r), FUNC(macpb1400_state::scsi_pdma_w));
++	map(0x50f10000, 0x50f100ff).rw(FUNC(macpb1400_state::scsi_r), FUNC(macpb1400_state::scsi_w));
++	map(0x50f80000, 0x50f800ff).rw(FUNC(macpb1400_state::pbx_r), FUNC(macpb1400_state::pbx_w));
++	map(0x5ffffff8, 0x5fffffff).r(FUNC(macpb1400_state::id_r));
++	map(0x50f14000, 0x50f15fff).rw(FUNC(macpb1400_state::singer_r), FUNC(macpb1400_state::singer_w));
++	map(0x50f12000, 0x50f13fff).rw(FUNC(macpb1400_state::scsi_pdma_r), FUNC(macpb1400_state::scsi_pdma_w));
++
++	map(0x50f1a000, 0x50f1a01f).rw(m_ata, FUNC(ata_interface_device::cs0_swap_r), FUNC(ata_interface_device::cs0_swap_w)).umask64(0xffff0000ffff0000);
++	map(0x50f1a000, 0x50f1a003).rw(FUNC(macpb1400_state::ata_data_r), FUNC(macpb1400_state::ata_data_w));
++	map(0x50f1a020, 0x50f1a03f).rw(m_ata, FUNC(ata_interface_device::cs1_swap_r), FUNC(ata_interface_device::cs1_swap_w)).umask64(0xffff0000ffff0000);
++	// second bus (expansion bay, according to Linux device tree Baboon reg 2): same layout starting at 0x50f1a080
++	map(0x50f1a080, 0x50f1a09f).rw(m_bay, FUNC(ata_interface_device::cs0_swap_r), FUNC(ata_interface_device::cs0_swap_w)).umask64(0xffff0000ffff0000);
++	map(0x50f1a080, 0x50f1a083).rw(FUNC(macpb1400_state::bay_data_r), FUNC(macpb1400_state::bay_data_w));
++	map(0x50f1a0a0, 0x50f1a0bf).rw(m_bay, FUNC(ata_interface_device::cs1_swap_r), FUNC(ata_interface_device::cs1_swap_w)).umask64(0xffff0000ffff0000);
++	map(0x50f1a0d0, 0x50f1a0df).rw(FUNC(macpb1400_state::baboon_r), FUNC(macpb1400_state::baboon_w));
++
++	map(0x50f1c000, 0x50f1c01f).rw(m_trex, FUNC(pb_trex_device::reg_r), FUNC(pb_trex_device::reg_w));
++	map(0x80000000, 0x8fffffff).rw(m_trex, FUNC(pb_trex_device::win_r), FUNC(pb_trex_device::win_w));
++	map(0x50f2a003, 0x50f2a003).rw(FUNC(macpb1400_state::icr_r), FUNC(macpb1400_state::icr_w));
++
++	// ECSC register (0x50f20000) and VRAM (0x60000000)
++	map(0x50000000, 0x6fffffff).m(m_ecsc, FUNC(ecsc_device::map));
++}
++
++// ---------------------------------------------------------------------------
++// Direct start: load ELF and jump in like BootX
++
++QUICKLOAD_LOAD_MEMBER(macpb1400_state::quickload_cb)
++{
++	const u64 len = image.length();
++	if (len < 52)
++		return std::make_pair(image_error::INVALIDIMAGE, "File too short for ELF");
++
++	std::vector<u8> elf(len);
++	image.fread(elf.data(), len);
++
++	if (get_u32be(&elf[0]) != 0x7f454c46 || elf[4] != 1 || elf[5] != 2 || get_u16be(&elf[18]) != 20)
++		return std::make_pair(image_error::INVALIDIMAGE, "no ELF32 big endian for PowerPC");
++
++	const u32 entry = get_u32be(&elf[24]);
++	const u32 phoff = get_u32be(&elf[28]);
++	const u16 phentsize = get_u16be(&elf[42]);
++	const u16 phnum = get_u16be(&elf[44]);
++
++	address_space &space = m_maincpu->space(AS_PROGRAM);
++	const u32 ramsize = m_ram->size();
++
++	// Linux kernels are linked at 0xc0000000; BootX loads physically from 0
++	auto phys = [](u32 a) -> u32 { return (a >= 0xc0000000) ? a - 0xc0000000 : a; };
++
++	u32 end = 0;
++	for (int i = 0; i < phnum; i++)
++	{
++		const u8 *ph = &elf[phoff + i * phentsize];
++		if (get_u32be(&ph[0]) != 1)     // PT_LOAD
++			continue;
++		const u32 offset = get_u32be(&ph[4]);
++		const u32 vaddr  = get_u32be(&ph[8]);
++		const u32 paddr  = get_u32be(&ph[12]);
++		const u32 filesz = get_u32be(&ph[16]);
++		const u32 memsz  = get_u32be(&ph[20]);
++		const u32 dest = phys(paddr ? paddr : vaddr);
++
++		if (u64(dest) + memsz > ramsize || u64(offset) + filesz > len)
++			return std::make_pair(image_error::INVALIDIMAGE, util::string_format("Segment %d does not fit (target %08x, size %x)", i, dest, memsz));
++
++		for (u32 j = 0; j < memsz; j++)
++			space.write_byte(dest + j, (j < filesz) ? elf[offset + j] : 0);
++		end = std::max(end, dest + memsz);
++		LOGMASKED(LOG_BOOT, "ELF segment %d: %08x..%08x (file %x)\n", i, dest, dest + memsz, filesz);
++	}
++
++	// boot_infos after the kernel, 64-KB aligned
++	const u32 bi = (end + 0xffff) & ~0xffff;
++	if (bi + 0x2000 > ramsize)
++		return std::make_pair(image_error::INVALIDIMAGE, "no space for boot_infos");
++	for (u32 j = 0; j < 0x2000; j++)
++		space.write_byte(bi + j, 0);
++
++	auto w32 = [&space, bi](u32 ofs, u32 v) { space.write_dword(bi + ofs, v); };
++	w32(BI_VERSION, 5);
++	w32(BI_COMPAT, 1);
++	w32(BI_LOGDISPBASE, 0x60000000);
++	w32(BI_MACHINEID, MACHID_POWERBOOK1400);
++	w32(BI_ARCH, BOOT_ARCH_NUBUS | BOOT_ARCH_NUBUS_POWERBOOK);
++	w32(BI_DISPRECT + 0, 0);
++	w32(BI_DISPRECT + 4, 0);
++	w32(BI_DISPRECT + 8, 800);
++	w32(BI_DISPRECT + 12, 600);
++	w32(BI_DISPDEPTH, 8);
++	w32(BI_DISPBASE, 0x60000000);
++	w32(BI_DISPROWBYTES, 800);
++	w32(BI_MEMMAP + 0, 0);
++	w32(BI_MEMMAP + 4, ramsize);
++	w32(BI_MEMMAPSIZE, 1);
++	w32(BI_FBSIZE, 0x100000);
++	// Kernel parameters directly after the structure (empty = kernel defaults)
++	w32(BI_PARAMSOFS, BI_STRUCTSIZE);
++	w32(BI_TOTALSIZE, BI_STRUCTSIZE + 256);
++
++	const u32 pc = phys(entry);
++	m_maincpu->set_state_int(PPC_MSR, 0x00001000);   // ME, MMU off, vectors at 0
++	m_maincpu->set_state_int(PPC_R3, BOOTX_MAGIC);
++	m_maincpu->set_state_int(PPC_R4, bi);
++	m_maincpu->set_state_int(PPC_R5, 0);
++	m_maincpu->set_state_int(PPC_R1, bi - 0x10);      // temporary stack below boot_infos
++	m_maincpu->set_state_int(PPC_PC, pc);
++
++	LOGMASKED(LOG_BOOT, "Direct boot: entry %08x, boot_infos %08x, RAM %d MB\n", pc, bi, ramsize >> 20);
++	return std::make_pair(std::error_condition(), std::string());
++}
++
++// ---------------------------------------------------------------------------
++
++static void pb1400_ata_devices(device_slot_interface &device)
++{
++	device.option_add("hdd", IDE_HARDDISK);
++	device.option_add("cdrom", ATAPI_CDROM);
++}
++
++void macpb1400_state::macpb1400(machine_config &config)
++{
++	PPC603E(config, m_maincpu, 133'333'333);
++	m_maincpu->set_bus_frequency(BUS_CLOCK);
++	m_maincpu->set_addrmap(AS_PROGRAM, &macpb1400_state::pb1400_map);
++
++	RAM(config, m_ram);
++	m_ram->set_default_size("48M");
++	m_ram->set_extra_options("8M,16M,24M,32M,40M,56M,64M");
++
++	R65NC22(config, m_via1, IO_CLOCK / 40);
++	m_via1->readpa_handler().set(FUNC(macpb1400_state::via1_in_a));
++	m_via1->readpb_handler().set(FUNC(macpb1400_state::via1_in_b));
++	m_via1->writepa_handler().set(FUNC(macpb1400_state::via1_out_a));
++	m_via1->writepb_handler().set(FUNC(macpb1400_state::via1_out_b));
++	m_via1->irq_handler().set(FUNC(macpb1400_state::via1_irq));
++	m_via1->cb2_handler().set(m_pmu, FUNC(pb_pmu_device::data_w));
++
++	PB_PMU(config, m_pmu);
++	m_pmu->cb1().set(m_via1, FUNC(via6522_device::write_cb1));
++	m_pmu->cb2().set(m_via1, FUNC(via6522_device::write_cb2));
++	m_pmu->ack().set([this] (int state) { m_pmu_ack = state; });
++	m_pmu->acr().set([this] () -> u8 { return m_via1->read(via6522_device::VIA_ACR); });
++	m_pmu->clr_cb1().set([this] (int state) { m_via1->write(via6522_device::VIA_IFR, 0x10); });
++
++	// SCC: Channel A = serial port (Mini-DIN-8), Channel B = infrared
++	SCC85C30(config, m_scc, IO_CLOCK / 4);
++	m_scc->configure_channels(3'686'400, 3'686'400, 3'686'400, 3'686'400);
++	m_scc->out_int_callback().set(FUNC(macpb1400_state::scc_irq));
++	m_scc->out_txda_callback().set("serial", FUNC(rs232_port_device::write_txd));
++	m_scc->out_dtra_callback().set("serial", FUNC(rs232_port_device::write_dtr));
++	m_scc->out_rtsa_callback().set("serial", FUNC(rs232_port_device::write_rts));
++
++	rs232_port_device &rs232(RS232_PORT(config, "serial", default_rs232_devices, "null_modem"));
++	rs232.rxd_handler().set(m_scc, FUNC(z80scc_device::rxa_w));
++	rs232.dcd_handler().set(m_scc, FUNC(z80scc_device::dcda_w));
++	rs232.cts_handler().set(m_scc, FUNC(z80scc_device::ctsa_w));
++
++	// SCSI (external HDI-30 connector); devices via -scsi:N harddisk etc.
++	auto &scsi(NSCSI_BUS(config, "scsi"));
++	for (int i = 0; i < 7; i++)
++		NSCSI_CONNECTOR(config, util::string_format("scsi:%d", i).c_str(), default_scsi_devices, nullptr);
++	NCR53C80(config, m_ncr5380);
++	scsi.set_external_device(7, m_ncr5380);
++	m_ncr5380->irq_handler().set(FUNC(macpb1400_state::scsi_irq));
++	m_ncr5380->drq_handler().set(FUNC(macpb1400_state::scsi_drq));
++
++	MAC_SCSI_HELPER(config, m_scsihelp);
++	m_scsihelp->scsi_read_callback().set(m_ncr5380, FUNC(ncr53c80_device::read));
++	m_scsihelp->scsi_write_callback().set(m_ncr5380, FUNC(ncr53c80_device::write));
++	m_scsihelp->scsi_dma_read_callback().set(m_ncr5380, FUNC(ncr53c80_device::dma_r));
++	m_scsihelp->scsi_dma_write_callback().set(m_ncr5380, FUNC(ncr53c80_device::dma_w));
++	m_scsihelp->cpu_halt_callback().set_inputline(m_maincpu, INPUT_LINE_HALT);
++
++	// internal IDE drive via Baboon
++	// As with the real 1400: drive only on the internal bus, CD drive only in the bay (the ROM addresses only the master device on each
++	// bus). NetBSD currently only knows bus 0: emu/start.sh attaches the CD during
++	// direct boot as a slave on bus 0 (-ata:1 cdrom -bay:0 "").
++	ATA_INTERFACE(config, m_ata).options(pb1400_ata_devices, "hdd", nullptr, false);
++	m_ata->irq_handler().set(FUNC(macpb1400_state::ata_irq));
++	ATA_INTERFACE(config, m_bay).options(pb1400_ata_devices, "cdrom", nullptr, false);
++	m_bay->irq_handler().set(FUNC(macpb1400_state::bay_irq));
++
++	// LCD
++	SPEAKER(config, "speaker", 2).front();
++	ASC_EASC(config, m_easc, 22.5792_MHz_XTAL);
++	m_easc->irqf_callback().set(FUNC(macpb1400_state::asc_irq));
++	m_easc->add_route(0, "speaker", 1.0, 0);
++	m_easc->add_route(1, "speaker", 1.0, 1);
++
++	ECSC(config, m_ecsc, 0);
++	m_ecsc->set_enabled_at_reset(true);
++	m_ecsc->write_irq().set(FUNC(macpb1400_state::vbl_irq));
++
++	PB_TREX(config, m_trex);
++	m_trex->irq().set(FUNC(macpb1400_state::trex_irq));
++
++	QUICKLOAD(config, "quickload", "elf", attotime::from_seconds(1)).set_load_callback(FUNC(macpb1400_state::quickload_cb));
++}
++
++static INPUT_PORTS_START( macpb1400 )
++INPUT_PORTS_END
++
++ROM_START( macpb1400 )
++	ROM_REGION64_BE(0x400000, "bootrom", ROMREGION_ERASEFF)
++	// Real ROM (read from the device itself) is optional; without ROM, direct boot via -quik
++	ROM_LOAD_OPTIONAL( "pb1400.rom", 0x000000, 0x400000, NO_DUMP )
++ROM_END
++
++} // anonymous namespace
++
++//    YEAR  NAME       PARENT  COMPAT  MACHINE    INPUT      CLASS            INIT        COMPANY           FULLNAME            FLAGS
++COMP( 1996, macpb1400, 0,      0,      macpb1400, macpb1400, macpb1400_state, empty_init, "Apple Computer", "PowerBook 1400cs", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
+diff --git a/src/mame/apple/pb_pmu.cpp b/src/mame/apple/pb_pmu.cpp
+new file mode 100644
+index 00000000..45fda81e
+--- /dev/null
++++ b/src/mame/apple/pb_pmu.cpp
+@@ -0,0 +1,568 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++/***************************************************************************
++
++    PG&E Powermanager for PowerBooks 5300/1400 – Protocol-level emulation.
++
++    Protocol (as with all VIA-coupled Apple PMUs, see NetBSD macppc pmu.c):
++      Host -> PMU: Host sets SR to "off" (ACR ...1 11..), writes SR, pulls PB4 low;
++                   the PMU clocks 8 bits over CB1, pulls PB3 low; Host releases PB4,
++                   PMU releases PB3.
++      PMU -> Host: Host sets SR to "on", reads SR (dummy), pulls PB4 low; PMU
++                   shifts 8 bits in over CB1/CB2, PB3 low; continue as above.
++    Command: cmd, [length if send table < 0], data; Response: [length if
++    receive table < 0], data. Tables from NetBSD sys/arch/macppc/dev/pmu.c
++    (Copyright (c) 2006 Michael Lorenz, BSD license).
++
++    Events (PMU_INT_*): a falling CB1 edge in idle state; the host fetches them
++    with 0x78 (INT_ACK).
++
++***************************************************************************/
++
++#include "emu.h"
++#include "pb_pmu.h"
++
++#include "cpu/powerpc/ppc.h"
++
++#include "multibyte.h"
++
++#define LOG_CMD (1U << 1)
++// Runtime command protocol: PB_PMU_LOG=1 (via emu/start.sh: PB_ENV="PB_PMU_LOG=1"), output to stdout
++#define VERBOSE (LOG_CMD)
++#define LOG_OUTPUT_FUNC pmu_log
++namespace {
++template <typename... Params> void pmu_log(Params &&... args)
++{
++	static const bool log_on = getenv("PB_PMU_LOG") != nullptr;
++	if (log_on)
++		osd_printf_info(std::forward<Params>(args)...);
++}
++} // anonymous namespace
++#include "logmacro.h"
++
++DEFINE_DEVICE_TYPE(PB_PMU, pb_pmu_device, "pb_pmu", "Apple PG&E PMU (HLE)")
++
++// Data bytes after the command, if >= 0 (otherwise a length byte follows)
++static const int8_t pm_send_len[256] = {
++	  -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,  -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x01, 0x01,   -1,   -1,   -1,   -1,   -1,   -1, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1, 0x00,
++	  -1, 0x00, 0x02, 0x01, 0x01,   -1,   -1,   -1, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x04, 0x14,   -1, 0x03,   -1,   -1,   -1,   -1, 0x00, 0x00, 0x02, 0x02,   -1,   -1,   -1,   -1,
++	0x01, 0x01,   -1,   -1,   -1,   -1,   -1,   -1, 0x00, 0x00,   -1,   -1, 0x01,   -1,   -1,   -1,
++	0x01, 0x00, 0x02, 0x02,   -1, 0x01, 0x03, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,   -1,   -1,   -1,
++	0x02,   -1,   -1, 0x00,   -1,   -1,   -1,   -1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,
++	0x01, 0x01, 0x01,   -1,   -1,   -1,   -1,   -1, 0x00, 0x00,   -1,   -1,   -1,   -1, 0x04, 0x04,
++	0x04,   -1, 0x00,   -1,   -1,   -1,   -1,   -1, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x01, 0x02,   -1,   -1,   -1,   -1,   -1,   -1, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x02, 0x02, 0x02, 0x04,   -1, 0x00,   -1,   -1, 0x01, 0x01, 0x03, 0x02,   -1,   -1,   -1,   -1,
++	  -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	  -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1, 0x01, 0x01,   -1,   -1, 0x00, 0x00,   -1,   -1,
++	  -1, 0x04, 0x00,   -1,   -1,   -1,   -1,   -1, 0x03,   -1, 0x00,   -1, 0x00,   -1,   -1, 0x00,
++	  -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++};
++
++// Response length including the (not transmitted) command byte; 1 = exactly one byte,
++// 0 = no response, < 0 = length byte + data
++static const int8_t pm_recv_len[256] = {
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,   -1,   -1,   -1,   -1,   -1, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x15,   -1, 0x02,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x03,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x03, 0x09,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1, 0x01, 0x01,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,   -1,   -1, 0x02,   -1,   -1,   -1,
++	0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1, 0x02,   -1,   -1,   -1,   -1, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
++};
++
++enum : uint8_t
++{
++	PMU_INT_ADB_AUTO = 0x04,
++	PMU_INT_ADB     = 0x10,
++	PMU_INT_TICK    = 0x80,
++};
++
++pb_pmu_device::pb_pmu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
++	device_t(mconfig, PB_PMU, tag, owner, clock),
++	device_nvram_interface(mconfig, *this),
++	m_cb1_cb(*this), m_cb2_cb(*this), m_ack_cb(*this), m_acr_cb(*this, 0), m_clr_cb1_cb(*this),
++	m_adbports(*this, "adbports")
++{
++}
++
++void pb_pmu_device::device_add_mconfig(machine_config &config)
++{
++	MACADB(config, m_adbports, 15'667'200);   // line remains unused
++}
++
++void pb_pmu_device::device_start()
++{
++	m_xfer_timer = timer_alloc(FUNC(pb_pmu_device::xfer_tick), this);
++	m_ackoff_timer = timer_alloc(FUNC(pb_pmu_device::ackoff_tick), this);
++	m_event_timer = timer_alloc(FUNC(pb_pmu_device::event_tick), this);
++	m_adb_timer = timer_alloc(FUNC(pb_pmu_device::adb_poll_tick), this);
++	m_rtc_offset = 0;
++	save_item(NAME(m_download_left));
++	save_item(NAME(m_req));
++	save_item(NAME(m_imask));
++	save_item(NAME(m_pending));
++	save_item(NAME(m_rtc_offset));
++	save_item(NAME(m_pram));
++}
++
++void pb_pmu_device::device_reset()
++{
++	m_req = 1;
++	m_state = ST_CMD;
++	m_in.clear();
++	m_out.clear();
++	m_outpos = 0;
++	m_imask = 0;
++	m_pending = 0;
++	m_event_data.clear();
++	m_cb1_cb(1);
++	m_ack_cb(1);
++	m_kbd_addr = 2; m_kbd_handler = 1;
++	m_mouse_addr = 3; m_mouse_handler = 1;
++	m_autopoll = 0;
++	for (int i = 0; i < 8; i++)
++		m_keys[i] = m_adbports->m_keys[i]->read();
++	m_keyq.clear();
++	m_mouse_x = m_adbports->m_mouse1->read();
++	m_mouse_y = m_adbports->m_mouse2->read();
++	m_mouse_btn = m_adbports->m_mouse0->read() & 1;
++	m_adb_timer->adjust(attotime::from_msec(11), 0, attotime::from_msec(11));
++}
++
++void pb_pmu_device::nvram_default()
++{
++	memset(m_pram, 0, sizeof(m_pram));
++	m_rtc_offset = 0;
++}
++
++bool pb_pmu_device::nvram_read(util::read_stream &file)
++{
++	auto const [err, actual] = util::read(file, m_pram, sizeof(m_pram));
++	return !err && actual == sizeof(m_pram);
++}
++
++bool pb_pmu_device::nvram_write(util::write_stream &file)
++{
++	auto const [err, actual] = util::write(file, m_pram, sizeof(m_pram));
++	return !err;
++}
++
++uint32_t pb_pmu_device::rtc_now() const
++{
++	// Mac time: seconds since 1.1.1904, local time
++	// form local time as seconds "since 1970" (without timezone), then shift to 1904
++	system_time st;
++	machine().current_datetime(st);
++	auto const &lt = st.local_time;
++	int y = lt.year, m = lt.month + 1, d = lt.mday;
++	// days since 1970-01-01 (algorithm by H. Hinnant)
++	y -= m <= 2;
++	int const era = (y >= 0 ? y : y - 399) / 400;
++	unsigned const yoe = unsigned(y - era * 400);
++	unsigned const doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
++	unsigned const doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
++	int64_t const days = int64_t(era) * 146097 + int64_t(doe) - 719468;
++	int64_t const secs = days * 86400 + lt.hour * 3600 + lt.minute * 60 + lt.second;
++	return uint32_t(secs + 2082844800LL + m_rtc_offset);
++}
++
++void pb_pmu_device::req_w(int state)
++{
++	state = state ? 1 : 0;
++	if (state == m_req)
++		return;
++	m_req = state;
++	if (!state)
++		m_xfer_timer->adjust(attotime::from_usec(20));
++	else
++		m_ackoff_timer->adjust(attotime::from_usec(5));
++}
++
++void pb_pmu_device::data_w(int state)
++{
++	m_shift = (m_shift << 1) | (state ? 1 : 0);
++	m_bitcount++;
++}
++
++TIMER_CALLBACK_MEMBER(pb_pmu_device::xfer_tick)
++{
++	bool const host_sends = (m_acr_cb() & 0x1c) == 0x1c;
++	if (host_sends)
++	{
++		m_shift = 0;
++		m_bitcount = 0;
++		for (int i = 0; i < 8; i++)
++		{
++			m_cb1_cb(0);   // falling edge: VIA puts bit on CB2
++			m_cb1_cb(1);
++		}
++		byte_from_host(m_shift);
++	}
++	else
++	{
++		uint8_t b = 0;
++		if (m_state == ST_REPLY && m_outpos < m_out.size())
++			b = m_out[m_outpos++];
++		for (int i = 0; i < 8; i++)
++		{
++			m_cb1_cb(0);
++			m_cb2_cb(BIT(b, 7 - i));
++			m_cb1_cb(1);   // rising edge: VIA takes over CB2
++		}
++		LOGMASKED(LOG_CMD, "-> %02x\n", b);
++		if (m_state == ST_REPLY && m_outpos >= m_out.size())
++		{
++			m_state = ST_CMD;
++			if (m_pending)
++				m_event_timer->adjust(attotime::from_usec(200));
++		}
++	}
++	m_clr_cb1_cb(1);   // shift clock should not fake a PMU interrupt
++	m_ack_cb(0);
++}
++
++TIMER_CALLBACK_MEMBER(pb_pmu_device::ackoff_tick)
++{
++	m_ack_cb(1);
++}
++
++TIMER_CALLBACK_MEMBER(pb_pmu_device::event_tick)
++{
++	if (!m_pending || m_state != ST_CMD || !m_req)
++		return;
++	// falling edge on CB1 = interrupt request
++	m_cb1_cb(0);
++	m_cb1_cb(1);
++}
++
++void pb_pmu_device::post_event(uint8_t bits, const std::vector<uint8_t> &data)
++{
++	m_pending |= bits;
++	m_event_data = data;
++	m_event_timer->adjust(attotime::from_usec(200));
++}
++
++void pb_pmu_device::byte_from_host(uint8_t b)
++{
++	if (m_download_left > 0)
++	{
++		// Firmware reload: raw bytes, no commands (see e1 "BORG")
++		if (--m_download_left == 0)
++		{ m_downloaded = true; LOGMASKED(LOG_CMD, "PMU: Firmware image received\n"); }
++		else if ((m_download_left & 0xfff) == 0)
++			LOGMASKED(LOG_CMD, "PMU: Firmware %d Bytes, %.1f s\n", 0x8000 - m_download_left, machine().time().as_double());
++		return;
++	}
++	if (VERBOSE & LOG_CMD)
++	{
++		// with 68k PC (r24 of the 68k emulator in ROM), so that commands can be assigned to the ROM location
++		device_state_interface *cpu = nullptr;
++		if (device_t *d = machine().root_device().subdevice(":maincpu"))
++			d->interface(cpu);
++		LOGMASKED(LOG_CMD, "<- %02x  r24=%08x\n", b, cpu ? u32(cpu->state_int(PPC_R24)) : 0);
++	}
++	switch (m_state)
++	{
++	case ST_CMD:
++	case ST_REPLY:   // new command aborts an unclaimed response
++		m_cmd = b;
++		m_in.clear();
++		m_len = pm_send_len[b];
++		if (m_len < 0)
++			m_state = ST_LEN;
++		else if (m_len == 0)
++			execute();
++		else
++			m_state = ST_DATA;
++		break;
++	case ST_LEN:
++		m_len = b;
++		if (m_len == 0)
++			execute();
++		else
++			m_state = ST_DATA;
++		break;
++	case ST_DATA:
++		m_in.push_back(b);
++		if (int(m_in.size()) >= m_len)
++			execute();
++		break;
++	}
++}
++
++void pb_pmu_device::execute()
++{
++	std::vector<uint8_t> r;
++	LOGMASKED(LOG_CMD, "cmd %02x len %d\n", m_cmd, int(m_in.size()));
++	switch (m_cmd)
++	{
++	case 0x30:   // set RTC
++		if (m_in.size() >= 4)
++		{
++			uint32_t const t = get_u32be(&m_in[0]);
++			m_rtc_offset += int32_t(t - rtc_now());
++		}
++		break;
++	case 0x38:   // read RTC
++	{
++		uint32_t const t = rtc_now();
++		r = { uint8_t(t >> 24), uint8_t(t >> 16), uint8_t(t >> 8), uint8_t(t) };
++		break;
++	}
++	case 0x32:   // write PRAM: offset, length, data (old form: offset, data…)
++	case 0x33:
++		// Mac OS/ROM sends offset, length, data (e.g. "32 len 3" = 1 byte, "len 18" = 16 bytes).
++		// Previously, the length byte was written as the first data byte – PRAM was always
++		// shifted afterwards and Mac OS restarted in loops.
++		if (m_in.size() >= 3 && m_in[1] == m_in.size() - 2)
++			for (size_t i = 2; i < m_in.size(); i++)
++				m_pram[(m_in[0] + i - 2) & 0xff] = m_in[i];
++		else if (m_in.size() >= 2)   // old form without length byte
++			for (size_t i = 1; i < m_in.size(); i++)
++				m_pram[(m_in[0] + i - 1) & 0xff] = m_in[i];
++		break;
++	case 0x3a:   // Read PRAM: offset, length
++	case 0x3b:
++		if (m_in.size() >= 2)
++			for (int i = 0; i < m_in[1]; i++)
++				r.push_back(m_pram[(m_in[0] + i) & 0xff]);
++		break;
++	case 0x70:   // Interrupt mask
++		if (!m_in.empty())
++			m_imask = m_in[0];
++		break;
++	case 0x78:   // Fetch interrupts
++		r.push_back(m_pending);
++		if (m_pending)
++			r.insert(r.end(), m_event_data.begin(), m_event_data.end());
++		m_pending = 0;
++		m_event_data.clear();
++		break;
++	case 0x20:   // ADB command: cmd, 0, length, data (or 0, 0x86, poll mask = autopoll on)
++		adb_command(m_in);
++		break;
++	case 0x21:   // Autopoll off
++		m_autopoll = 0;
++		break;
++	case 0x7e:   // Power off ("MATT")
++		logerror("PMU: Power off\n");
++		machine().schedule_exit();
++		break;
++	case 0xd0:   // CPU reset
++		logerror("PMU: Restart\n");
++		machine().schedule_soft_reset();
++		break;
++	case 0xe1:   // "BORG": afterwards the ROM transfers the 32-KB image of the PMU firmware (68HC05 code,
++	             // in ROM from 0x1179a4) as raw bytes. The HLE discards it, but must count it.
++		if (m_in.size() == 4 && !memcmp(&m_in[0], "BORG", 4))
++		{
++			m_download_left = 0x8000;
++			LOGMASKED(LOG_CMD, "PMU: Firmware reload begins\n");
++		}
++		break;
++	case 0xe2:   // Firmware status: 0x62 ('b') = firmware running. Otherwise the ROM (68k 0x1279aa) loads via e1
++	             // afterwards and queries e2 up to 30 times; without 0x62 error d7=0x10 -> Test Manager.
++		r = { uint8_t(m_downloaded ? 0x62 : 0x00) };
++		break;
++	case 0xea:   // Version
++		r = { 0x0c };
++		break;
++	case 0x6b:   // Batterie (alt): Netzteil dran, Akku voll
++		r = { 0x05, 0x00, 0x80 };
++		break;
++	case 0x68:   // Status
++		r = { 0x01, 0x00, 0x00 };
++		break;
++	case 0x63:   // sent from the 1400 ROM without arguments, reads 2 bytes (alternating with 0x6f; Linux table does not fit here)
++		r = { 0x00, 0x00 };
++		break;
++	case 0x6f:   // Smart-Battery-Zustand (1400/3400 ff.): Format 3, Flags (Bit 0 Netzteil, Bit 2 Akku da),
++	             // Charge, Maximum, Current (signed), Voltage. Without a response, the Mac OS Power Manager
++	             // (ID 0x0a07) and with it ADB (mouse/keyboard) hung.
++		r = { 0x03, 0x05, 0x64, 0x64, 0x00, 0xa8 };
++		break;
++	case 0x4d:   // Schachtmodul-Kennung (ROM ReadHWMediaBayID 0x400c2d40, Argument 1; Kennung = Bits 0-2)
++		r = { m_bay_id };
++		break;
++	case 0xdc:   // Deckel offen
++		r = { 0x00 };
++		break;
++	default:
++		break;
++	}
++
++	// Format response according to table
++	int const rl = pm_recv_len[m_cmd];
++	m_out.clear();
++	m_outpos = 0;
++	if (rl < 0)
++	{
++		m_out.push_back(uint8_t(r.size()));
++		m_out.insert(m_out.end(), r.begin(), r.end());
++	}
++	else if (rl == 1)
++		m_out.push_back(r.empty() ? 0 : r[0]);
++	else if (rl > 1)
++	{
++		r.resize(rl - 1, 0);
++		m_out = r;
++	}
++	m_state = m_out.empty() ? ST_CMD : ST_REPLY;
++	if (m_state == ST_CMD && m_pending)
++		m_event_timer->adjust(attotime::from_usec(200));
++}
++
++//**************************************************************************
++// ADB devices
++//**************************************************************************
++
++void pb_pmu_device::adb_scan()
++{
++	// Key state changes queued (ADB code = row*16 + bit, release = | 0x80)
++	for (int r = 0; r < 8; r++)
++	{
++		uint16_t const now = m_adbports->m_keys[r]->read();
++		uint16_t const diff = now ^ m_keys[r];
++		for (int b = 0; diff && b < 16; b++)
++			if (BIT(diff, b) && m_keyq.size() < 32)
++				m_keyq.push_back(uint8_t(r * 16 + b) | (BIT(now, b) ? 0 : 0x80));
++		m_keys[r] = now;
++	}
++}
++
++bool pb_pmu_device::adb_talk(uint8_t cmd, std::vector<uint8_t> &out)
++{
++	int const addr = cmd >> 4, reg = cmd & 3;
++	out.clear();
++	if (addr == m_kbd_addr)
++	{
++		switch (reg)
++		{
++		case 0:
++			adb_scan();
++			if (m_keyq.empty())
++				return false;
++			out.push_back(m_keyq.front()); m_keyq.erase(m_keyq.begin());
++			if (!m_keyq.empty()) { out.push_back(m_keyq.front()); m_keyq.erase(m_keyq.begin()); }
++			else out.push_back(0xff);
++			return true;
++		case 2: out = { 0xff, 0xff }; return true;
++		case 3: out = { uint8_t(0x60 | m_kbd_addr), m_kbd_handler }; return true;
++		}
++		return false;
++	}
++	if (addr == m_mouse_addr)
++	{
++		switch (reg)
++		{
++		case 0:
++		{
++			int const nx = m_adbports->m_mouse1->read(), ny = m_adbports->m_mouse2->read();
++			int const btn = m_adbports->m_mouse0->read() & 1;
++			int dx = int8_t(uint8_t(nx - m_mouse_x)), dy = int8_t(uint8_t(ny - m_mouse_y));
++			if (!dx && !dy && btn == m_mouse_btn)
++				return false;
++			dx = std::clamp(dx, -63, 63); dy = std::clamp(dy, -63, 63);
++			m_mouse_x += dx; m_mouse_y += dy; m_mouse_btn = btn;
++			m_mouse_x &= 0xff; m_mouse_y &= 0xff;
++			out = { uint8_t((btn ? 0 : 0x80) | (dy & 0x7f)), uint8_t(0x80 | (dx & 0x7f)) };
++			return true;
++		}
++		case 3: out = { uint8_t(0x60 | m_mouse_addr), m_mouse_handler }; return true;
++		}
++		return false;
++	}
++	return false;
++}
++
++void pb_pmu_device::adb_command(const std::vector<uint8_t> &pkt)
++{
++	if (pkt.size() < 2)
++		return;
++	if (pkt[0] == 0 && pkt[1] == 0x86 && pkt.size() >= 4)
++	{
++		m_autopoll = (pkt[2] << 8) | pkt[3];
++		return;
++	}
++	uint8_t const cmd = pkt[0];
++	int const addr = cmd >> 4, reg = cmd & 3;
++	std::vector<uint8_t> data;
++	if (pkt.size() > 3)
++		data.assign(pkt.begin() + 3, pkt.end());
++	switch ((cmd >> 2) & 3)
++	{
++	case 0:   // SendReset / Flush
++		if ((cmd & 0x0f) == 0)
++		{
++			m_kbd_addr = 2; m_kbd_handler = 1; m_mouse_addr = 3; m_mouse_handler = 1;
++			m_keyq.clear();
++		}
++		post_event(PMU_INT_ADB, { cmd });
++		break;
++	case 2:   // Listen
++		if (reg == 3 && data.size() >= 2)
++		{
++			uint8_t *a = nullptr, *h = nullptr;
++			if (addr == m_kbd_addr) { a = &m_kbd_addr; h = &m_kbd_handler; }
++			else if (addr == m_mouse_addr) { a = &m_mouse_addr; h = &m_mouse_handler; }
++			if (a)
++			{
++				if (data[1] == 0xfe)
++					*a = data[0] & 0x0f;
++				else if (data[1] != 0x00 && data[1] != 0xfd && data[1] != 0xff)
++				{
++					if ((h == &m_kbd_handler && (data[1] == 1 || data[1] == 2 || data[1] == 3)) ||
++						(h == &m_mouse_handler && (data[1] == 1 || data[1] == 2)))
++						*h = data[1];
++				}
++			}
++		}
++		post_event(PMU_INT_ADB, { cmd });
++		break;
++	case 3:   // Talk
++	{
++		std::vector<uint8_t> out;
++		std::vector<uint8_t> ev = { cmd };
++		if (adb_talk(cmd, out))
++			ev.insert(ev.end(), out.begin(), out.end());
++		post_event(PMU_INT_ADB, ev);
++		break;
++	}
++	default:
++		post_event(PMU_INT_ADB, { cmd });
++		break;
++	}
++}
++
++TIMER_CALLBACK_MEMBER(pb_pmu_device::adb_poll_tick)
++{
++	if (!m_autopoll || m_pending || m_state != ST_CMD)
++		return;
++	for (uint8_t addr : { m_kbd_addr, m_mouse_addr })
++	{
++		if (!BIT(m_autopoll, addr))
++			continue;
++		uint8_t const cmd = (addr << 4) | 0x0c;
++		std::vector<uint8_t> out;
++		if (adb_talk(cmd, out))
++		{
++			std::vector<uint8_t> ev = { cmd };
++			ev.insert(ev.end(), out.begin(), out.end());
++			post_event(PMU_INT_ADB | PMU_INT_ADB_AUTO, ev);
++			return;
++		}
++	}
++}
+diff --git a/src/mame/apple/pb_pmu.h b/src/mame/apple/pb_pmu.h
+new file mode 100644
+index 00000000..ceaecc02
+--- /dev/null
++++ b/src/mame/apple/pb_pmu.h
+@@ -0,0 +1,87 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++#ifndef MAME_APPLE_PB_PMU_H
++#define MAME_APPLE_PB_PMU_H
++
++#pragma once
++
++#include "macadb.h"
++
++// HLE of the PG&E power manager (68HC05, firmware not available) for PowerBooks 5300/1400.
++// Interface to the host: VIA1 shift register (external clock CB1, data CB2),
++// PB4 = request from host (active low), PB3 = PMU acknowledgment (active low).
++class pb_pmu_device : public device_t, public device_nvram_interface
++{
++public:
++	pb_pmu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
++
++	auto cb1() { return m_cb1_cb.bind(); }        // Shift clock / interrupt edge to VIA
++	auto cb2() { return m_cb2_cb.bind(); }        // Data to VIA
++	auto ack() { return m_ack_cb.bind(); }        // PB3 (0 = acknowledgment)
++	auto acr() { return m_acr_cb.bind(); }        // Read VIA ACR (direction)
++	auto clr_cb1() { return m_clr_cb1_cb.bind(); } // Clear CB1 flag after transfer
++
++	void req_w(int state);   // PB4 from host
++	void data_w(int state);  // CB2 from VIA (shift out)
++	// Module identifier in expansion bay (PMU command 0x4d): 3 = ATA device (HDD/CD),
++	// 7 = empty (ROM MediaBayGetType 0x400c2c40 for form factor 310/311)
++	void set_bay_id(uint8_t id) { m_bay_id = id; }
++
++protected:
++	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
++	virtual void device_start() override ATTR_COLD;
++	virtual void device_reset() override ATTR_COLD;
++	virtual void nvram_default() override;
++	virtual bool nvram_read(util::read_stream &file) override;
++	virtual bool nvram_write(util::write_stream &file) override;
++
++private:
++	TIMER_CALLBACK_MEMBER(xfer_tick);
++	TIMER_CALLBACK_MEMBER(ackoff_tick);
++	TIMER_CALLBACK_MEMBER(event_tick);
++	TIMER_CALLBACK_MEMBER(adb_poll_tick);
++	void adb_command(const std::vector<uint8_t> &pkt);
++	bool adb_talk(uint8_t cmd, std::vector<uint8_t> &out);
++	void adb_scan();
++	void byte_from_host(uint8_t b);
++	void execute();
++	void post_event(uint8_t bits, const std::vector<uint8_t> &data);
++	uint32_t rtc_now() const;
++
++	devcb_write_line m_cb1_cb, m_cb2_cb, m_ack_cb;
++	devcb_read8 m_acr_cb;
++	devcb_write_line m_clr_cb1_cb;
++
++	emu_timer *m_xfer_timer, *m_ackoff_timer, *m_event_timer, *m_adb_timer;
++	required_device<macadb_device> m_adbports;   // only as source of keyboard/mouse ports
++
++	// ADB devices (HLE): keyboard and mouse/trackpad
++	uint8_t m_kbd_addr, m_kbd_handler, m_mouse_addr, m_mouse_handler;
++	uint16_t m_autopoll;
++	uint16_t m_keys[8];
++	std::vector<uint8_t> m_keyq;
++	int m_mouse_x, m_mouse_y, m_mouse_btn;
++
++	int m_req;
++	uint8_t m_shift;
++	int m_bitcount;
++
++	enum { ST_CMD, ST_LEN, ST_DATA, ST_REPLY } m_state;
++	uint8_t m_cmd;
++	int m_len;
++	int m_download_left = 0;   // remaining bytes of firmware image expected
++	bool m_downloaded = false;   // image fully received
++	std::vector<uint8_t> m_in, m_out;
++	size_t m_outpos;
++
++	uint8_t m_imask;
++	uint8_t m_pending;
++	std::vector<uint8_t> m_event_data;
++	int32_t m_rtc_offset;          // seconds relative to host clock
++	uint8_t m_pram[256];
++	uint8_t m_bay_id = 7;
++};
++
++DECLARE_DEVICE_TYPE(PB_PMU, pb_pmu_device)
++
++#endif
+diff --git a/src/mame/apple/pb_trex.cpp b/src/mame/apple/pb_trex.cpp
+new file mode 100644
+index 00000000..ba2c1e3c
+--- /dev/null
++++ b/src/mame/apple/pb_trex.cpp
+@@ -0,0 +1,217 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++/***************************************************************************
++
++    Apple TREX, PCMCIA controller (PowerBook 190/5300/1400)
++
++    Apple never documented TREX. The register model follows what the
++    experimental Linux driver trex.c (T. Lindgren, 2003) uses; see
++    docs/HARDWARE.md of the pb1400 project. Unverified assumptions:
++    - int_status bit 6 = card IRQ (real hardware, photo 2026-12-18; Linux template named bit 4)
++    - Byte lanes: card byte n appears at host address n; a 16-bit access at
++      even address returns (byte n << 8) | byte n+1 (68030-style bus).
++
++    Window per socket (socket 0 at 0x80000000, socket 1 at 0x88000000):
++      +0x0000000  Attribute or shared memory (cfg bit 5)
++      +0x4000000  I/O space
++
++***************************************************************************/
++
++#include "emu.h"
++#include "pb_trex.h"
++
++#include "bus/pccard/ne2000pcc.h"
++#include "bus/pccard/pb_cfcard.h"
++
++#define VERBOSE 1
++// Runtime register protocol: PB_TREX_LOG=1 (via emu/start.sh: PB_ENV="PB_TREX_LOG=1")
++#define LOG_OUTPUT_FUNC trex_log
++namespace {
++template <typename... Params> void trex_log(Params &&... args)
++{
++	static const bool log_on = getenv("PB_TREX_LOG") != nullptr;
++	if (log_on)
++		osd_printf_info(std::forward<Params>(args)...);
++}
++} // anonymous namespace
++#include "logmacro.h"
++
++DEFINE_DEVICE_TYPE(PB_TREX, pb_trex_device, "pb_trex", "Apple TREX PCMCIA controller")
++
++static void pb_pccards(device_slot_interface &device)
++{
++	device.option_add("ne2000", PCCARD_NE2000);
++	device.option_add("cf", PCCARD_PB_CF);        // CompactFlash in PCMCIA adapter
++}
++
++pb_trex_device::pb_trex_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
++	device_t(mconfig, PB_TREX, tag, owner, clock),
++	m_slot(*this, "slot%u", 0U),
++	m_irq_cb(*this),
++	m_irq_state(0)
++{
++}
++
++void pb_trex_device::device_add_mconfig(machine_config &config)
++{
++	PCCARD_SLOT(config, m_slot[0], pb_pccards, "ne2000");
++	PCCARD_SLOT(config, m_slot[1], pb_pccards, nullptr);
++	m_slot[0]->cd1().set(FUNC(pb_trex_device::cd1_w<0>));
++	m_slot[0]->cd2().set(FUNC(pb_trex_device::cd2_w<0>));
++	m_slot[0]->ireq().set(FUNC(pb_trex_device::ireq_w<0>));
++	m_slot[1]->cd1().set(FUNC(pb_trex_device::cd1_w<1>));
++	m_slot[1]->cd2().set(FUNC(pb_trex_device::cd2_w<1>));
++	m_slot[1]->ireq().set(FUNC(pb_trex_device::ireq_w<1>));
++}
++
++void pb_trex_device::device_start()
++{
++	m_armed = false;
++	for (int s = 0; s < 2; s++)
++	{
++		m_cd[s][0] = m_cd[s][1] = 1;
++		m_ireq[s] = 0;
++	}
++	save_item(NAME(m_cfg));
++	save_item(NAME(m_power));
++	save_item(NAME(m_intstat));
++	save_item(NAME(m_intdis));
++	save_item(NAME(m_cd));
++	save_item(NAME(m_ireq));
++	save_item(NAME(m_irq_state));
++	save_item(NAME(m_armed));
++}
++
++void pb_trex_device::device_reset()
++{
++	for (int s = 0; s < 2; s++)
++	{
++		m_cfg[s] = 0;
++		m_power[s] = 0;
++		m_intstat[s] = card_present(s) ? 0x04 : 0;
++		m_intdis[s] = 0;
++	}
++	// The ROM does not touch TREX at startup and has no handler for the socket interrupt:
++	// a plugged-in card must not trigger it immediately after reset (otherwise Sad Mac 0F/33).
++	// Report only when a driver (Mac OS PC Card Manager, NetBSD trex) accesses.
++	m_armed = false;
++	update_irq();
++}
++
++void pb_trex_device::cd_w(int slot, int line, int state)
++{
++	state = state ? 1 : 0;
++	if (m_cd[slot][line] != state)
++	{
++		m_cd[slot][line] = state;
++		m_intstat[slot] |= 0x04;
++		LOG("slot %d CD%d = %d\n", slot, line + 1, state);
++		update_irq();
++	}
++}
++
++void pb_trex_device::update_irq()
++{
++	int st = 0;
++	for (int s = 0; s < 2 && m_armed; s++)
++	{
++		if (m_intstat[s] & 0x04)
++			st = 1;
++		if ((m_cfg[s] & 0x04) && m_ireq[s] && powered(s))
++			st = 1;
++	}
++	if (st != m_irq_state)
++	{
++		m_irq_state = st;
++		m_irq_cb(st);
++	}
++}
++
++uint8_t pb_trex_device::reg_r(offs_t offset)
++{
++	int const s = (offset >> 4) & 1;
++	uint8_t data = 0;
++	switch (offset & 0xf)
++	{
++	case 0x1: data = m_cfg[s]; break;
++	case 0x2: data = m_power[s]; break;
++	case 0x3:
++	case 0x5:
++		data = (m_cd[s][0] ? 0x04 : 0) | (m_cd[s][1] ? 0x08 : 0);
++		if (card_present(s) && powered(s))
++			data |= 0x03;
++		break;
++	case 0x9:
++		data = m_intstat[s] & 0x04;
++		if ((m_cfg[s] & 0x04) && m_ireq[s] && powered(s))
++			data |= 0x40;
++		break;
++	case 0xf: data = m_intdis[s]; break;
++	}
++	if (!machine().side_effects_disabled())
++	{
++		LOG("reg_r %02x = %02x\n", offset, data);
++		if (!m_armed) { m_armed = true; update_irq(); }
++	}
++	return data;
++}
++
++void pb_trex_device::reg_w(offs_t offset, uint8_t data)
++{
++	int const s = (offset >> 4) & 1;
++	LOG("reg_w %02x = %02x\n", offset, data);
++	m_armed = true;
++	switch (offset & 0xf)
++	{
++	case 0x1: m_cfg[s] = data; break;
++	case 0x2:
++		if ((data ^ m_power[s]) & 0x02)
++			m_intstat[s] |= 0x04;   // Report ready-to-change
++		// Real hardware (protocol 2026-12-18): Power-on clears CFG bit 0,
++		// without bit 0, accesses to the card return only 00
++		if ((data & ~m_power[s]) & 0x02)
++			m_cfg[s] &= ~0x01;
++		m_power[s] = data;
++		break;
++	case 0x9: m_intstat[s] &= data; break;   // Write 0 = clear
++	case 0xf: m_intdis[s] = data; break;
++	}
++	update_irq();
++}
++
++uint16_t pb_trex_device::win_r(offs_t offset, uint16_t mem_mask)
++{
++	offs_t const a = offset << 1;
++	int const s = BIT(a, 27);
++	offs_t const w = (a & 0x3ffffff) >> 1;
++	if (!powered(s))
++		return 0xffff;
++	if (!(m_cfg[s] & 0x01))
++		return 0x0000;
++	uint16_t const m = swapendian_int16(mem_mask);
++	uint16_t d;
++	if (BIT(a, 26))
++		d = m_slot[s]->read_io(w, m);
++	else if (m_cfg[s] & 0x20)
++		d = m_slot[s]->read_reg(w, m);
++	else
++		d = m_slot[s]->read_memory(w, m);
++	return swapendian_int16(d);
++}
++
++void pb_trex_device::win_w(offs_t offset, uint16_t data, uint16_t mem_mask)
++{
++	offs_t const a = offset << 1;
++	int const s = BIT(a, 27);
++	offs_t const w = (a & 0x3ffffff) >> 1;
++	if (!powered(s) || !(m_cfg[s] & 0x01))
++		return;
++	uint16_t const m = swapendian_int16(mem_mask);
++	uint16_t const d = swapendian_int16(data);
++	if (BIT(a, 26))
++		m_slot[s]->write_io(w, d, m);
++	else if (m_cfg[s] & 0x20)
++		m_slot[s]->write_reg(w, d, m);
++	else
++		m_slot[s]->write_memory(w, d, m);
++}
+diff --git a/src/mame/apple/pb_trex.h b/src/mame/apple/pb_trex.h
+new file mode 100644
+index 00000000..011319d0
+--- /dev/null
++++ b/src/mame/apple/pb_trex.h
+@@ -0,0 +1,52 @@
++// license:BSD-3-Clause
++// copyright-holders:pb1400-Projekt
++#ifndef MAME_APPLE_PB_TREX_H
++#define MAME_APPLE_PB_TREX_H
++
++#pragma once
++
++#include "bus/pccard/pccard.h"
++
++// Apple TREX: PCMCIA controller for PowerBooks 190/5300/1400 (two sockets)
++class pb_trex_device : public device_t
++{
++public:
++	pb_trex_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock = 0);
++
++	auto irq() { return m_irq_cb.bind(); }
++
++	uint8_t reg_r(offs_t offset);                       // 0x50f1c000, 0x10 per socket
++	void reg_w(offs_t offset, uint8_t data);
++	uint16_t win_r(offs_t offset, uint16_t mem_mask);   // 0x80000000-0x8fffffff
++	void win_w(offs_t offset, uint16_t data, uint16_t mem_mask);
++
++protected:
++	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
++	virtual void device_start() override ATTR_COLD;
++	virtual void device_reset() override ATTR_COLD;
++
++private:
++	template <int N> void cd1_w(int state) { cd_w(N, 0, state); }
++	template <int N> void cd2_w(int state) { cd_w(N, 1, state); }
++	template <int N> void ireq_w(int state) { m_ireq[N] = state; update_irq(); }
++	void cd_w(int slot, int line, int state);
++	void update_irq();
++	bool card_present(int s) const { return !m_cd[s][0] && !m_cd[s][1]; }
++	bool powered(int s) const { return (m_power[s] & 0x02) && !(m_cfg[s] & 0x02); }
++
++	required_device_array<pccard_slot_device, 2> m_slot;
++	devcb_write_line m_irq_cb;
++
++	uint8_t m_cfg[2];        // +1 Bit5 attribute memory, Bit2 card IRQ on, Bit1 off
++	uint8_t m_power[2];      // +2 Bit1 power supply
++	uint8_t m_intstat[2];    // +9 Bit2 status change (latched)
++	uint8_t m_intdis[2];     // +f
++	uint8_t m_cd[2][2];      // CD1/CD2 per socket, 1 = empty
++	uint8_t m_ireq[2];
++	int m_irq_state;
++	bool m_armed;   // only report interrupts after the first register access by a driver
++};
++
++DECLARE_DEVICE_TYPE(PB_TREX, pb_trex_device)
++
++#endif // MAME_APPLE_PB_TREX_H
+diff --git a/src/mame/mame.lst b/src/mame/mame.lst
+index d1fc47a4..a1746822 100644
+--- a/src/mame/mame.lst
++++ b/src/mame/mame.lst
+@@ -1399,6 +1399,9 @@ macpb170
+ macpb180
+ macpb180c
+ 
++@source:apple/macpb1400.cpp
++macpb1400
++
+ @source:apple/macpwrbkmsc.cpp
+ macpb150
+ macpd210
+diff --git a/src/osd/modules/debugger/debuggdbstub.cpp b/src/osd/modules/debugger/debuggdbstub.cpp
+index 303b6928..e0c7b506 100644
+--- a/src/osd/modules/debugger/debuggdbstub.cpp
++++ b/src/osd/modules/debugger/debuggdbstub.cpp
+@@ -750,6 +750,7 @@ static const std::map<std::string, const gdb_register_map &> gdb_register_maps =
+ 	{ "arm7_le",    gdb_register_map_arm7 },
+ 	{ "r4600",      gdb_register_map_r4600 },
+ 	{ "ppc601",     gdb_register_map_ppc601 },
++	{ "ppc603e",    gdb_register_map_ppc601 },  // pb1400: same register view (GPR, PC, MSR, CR, LR, CTR, XER, FPR)
+ 	{ "m68030",     gdb_register_map_m68030 },
+ 	{ "m68020pmmu", gdb_register_map_m68020pmmu },
+ 	{ "m68010",     gdb_register_map_m68010 },

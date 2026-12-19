@@ -1,0 +1,56 @@
+#	$NetBSD$
+#
+# Devices of the PowerBook 1400. Register new drivers here.
+
+# Zilog 85C30 (SCC) with the two serial channels.
+# Channel A (channel 0) is the serial port and the console.
+device	zsc { channel = -1 }
+attach	zsc at mainbus
+file	arch/evbppc/pb1400/dev/zs.c		zsc needs-flag
+file	dev/ic/z8530sc.c			zsc
+
+device	zstty: tty
+attach	zstty at zsc
+file	dev/ic/z8530tty.c			zstty needs-flag
+
+# Powermanager (PMU, PG&E): Real-time clock, power off, restart and ADB-bus
+# (keyboard, mouse/trackpad). Hangs on VIA1 and is addressed via the
+# shift register (PB4/PB3). The ADB part (dev/adb/files.adb)
+# is included via files.pb1400 (define adb_bus).
+device	pbpmu : adb_bus
+attach	pbpmu at mainbus
+file	arch/evbppc/pb1400/dev/pbpmu.c	pbpmu
+
+# Baboon-IDE: internal port and expansion bay.
+# The MI driver dev/ic/wdc.c is included via sys/conf/files
+# (device wdc: ata, wdc_common); only the machine-dependent
+# part belongs here.
+attach	wdc at mainbus with wdc_pb
+file	arch/evbppc/pb1400/dev/wdc_pb.c	wdc_pb
+
+# NCR 53C80 (SCSI), own SCSI-ID 7, PIO only. The MI parts are already
+# included: scsipi via dev/scsipi/files.scsipi (device scsi), the
+# 5380 driver via sys/conf/files (define ncr5380sbc).
+device	pbsbc: scsi, ncr5380sbc
+attach	pbsbc at mainbus
+file	arch/evbppc/pb1400/dev/pbsbc.c	pbsbc
+
+# PCMCIA controller TREX with two sockets. The MI part (pcmcia) and the
+# card drivers are included via dev/pcmcia/files.pcmcia
+# (device pcmcia, attach pcmcia at pcmciabus).
+device	trex: pcmciabus
+attach	trex at mainbus
+file	arch/evbppc/pb1400/dev/trex.c	trex
+
+# LCD controller ECSC: internal screen 800x600 with 8 bit,
+# frame buffer at 0x60000000. The MI part is genfb
+# (dev/wsfb/files.wsfb, device genfb); wsdisplay hangs as
+# a second console on top (attach wsdisplay at wsemuldisplaydev).
+device	ecscfb: genfb, wsemuldisplaydev, rasops8
+attach	ecscfb at mainbus
+file	arch/evbppc/pb1400/dev/ecscfb.c	ecscfb
+
+# Singer/EASC: Stereo playback via the two byte FIFOs.
+device	pbaudio: audiobus
+attach	pbaudio at mainbus
+file	arch/evbppc/pb1400/dev/pbaudio.c	pbaudio

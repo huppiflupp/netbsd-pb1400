@@ -1,0 +1,93 @@
+#	$NetBSD$
+#
+#	PB1400 -- Apple PowerBook 1400 (603e, without Open Firmware), boot via BootX
+#
+
+include 	"arch/evbppc/conf/std.pb1400"
+
+options 	MSGBUFSIZE=0x10000
+maxusers	16
+
+options 	INSECURE
+options 	NTP
+#options 	KTRACE		# removed since k44 (2026-12-19)
+#options 	SYSVMSG		# removed since k44 (2026-12-19)
+#options 	SYSVSEM		# removed since k44 (2026-12-19)
+options 	SYSVSHM
+options 	BUFQ_PRIOCSCAN
+# Debugging (DDB, DIAGNOSTIC, symbols) is in PB1400_DEBUG: this kernel is
+# built for speed/memory (3.4 instead of 4.8 MB). If kernel suspicion, build PB1400_DEBUG.
+
+# Kernel modules (reload new hardware)
+options 	MODULAR
+# Speed: do not pre-fill local variables with pattern (gcc default in kernel:
+# -ftrivial-auto-var-init=pattern costs memory instructions in every function).
+makeoptions	CPUFLAGS="-ftrivial-auto-var-init=uninitialized"
+makeoptions	COPY_SYMTAB=1		# Symbol table: without it no module loads (kobj: symbol not found)
+options 	MODULAR_DEFAULT_AUTOLOAD
+
+# compat_netbsd50 removed: compat_50..100 load as modules on demand
+
+# MI driver ncr5380sbc (pbsbc): bus_space variant instead of pointer,
+# since powerpc is not in the architecture list of ncr5380var.h
+options 	NCR5380_USE_BUS_SPACE
+
+options 	DKWEDGE_AUTODISCOVER
+options 	DKWEDGE_METHOD_GPT
+options 	DKWEDGE_METHOD_APPLE	# Apple partition tables (Mac disks)
+options 	DKWEDGE_METHOD_BSD44	# BSD disklabel in sector 1 (CF card: HFS first, NetBSD behind)
+
+# wscons: wsdisplay0 (ecscfb) is the system console, kernel messages additionally
+# serial; with "console=serial" on the command line, the serial console remains
+# system console and wsdisplay0 a second (see pb1400/dev/ecscfb.c)
+options 	WSEMUL_VT100		# VT100 / VT220 emulation
+options 	WSDISPLAY_DEFAULTSCREENS=4	# screens without wsconscfg (X needs one)
+options 	WSDISPLAY_COMPAT_USL	# VT switching for X
+options 	WSDISPLAY_COMPAT_RAWKBD	# raw keyboard for X
+options 	WS_DEFAULT_FG=WSCOL_WHITE
+options 	WS_DEFAULT_BG=WSCOL_BLACK
+options 	WS_KERNEL_FG=WSCOL_LIGHT_GREEN
+options 	WS_KERNEL_BG=WSCOL_BLACK
+options 	FONT_SPLEEN8x16		# console font: 100x37 characters on 800x600 (Gallant 12x22: only 66x27)
+
+file-system 	FFS
+# as modules (autoload): nfs, cd9660, msdos, hfs, fdesc, null, mfs, puffs
+file-system 	KERNFS
+file-system 	PROCFS
+file-system 	TMPFS
+file-system 	PTYFS
+options 	FFS_EI
+options 	FFS_NO_SNAPSHOT
+options 	WAPBL
+options 	DISKLABEL_EI
+
+
+options 	INET
+#options 	INET6		# since k43 (2026-12-19): saves ~0.3 MB, home network only IPv4
+
+config		netbsd	root on ? type ?
+
+mainbus0	at root
+cpu*		at mainbus0
+
+include 	"arch/evbppc/conf/PB1400.devices"
+
+# Singer/EASC: audio(4) and console bell via the speaker.
+pbaudio0	at mainbus?
+audio*		at audiobus?
+spkr*		at audio?
+
+pseudo-device	loop
+# as modules (autoload): vnd, bpf, npf, if_ppp, if_sl, if_tun, putter
+pseudo-device	pty
+pseudo-device	wsmux			# keyboard/mouse to wsdisplay (otherwise ENXIO with X)
+pseudo-device	clockctl
+pseudo-device	drvctl
+pseudo-device	ksyms
+
+options 	PAX_SEGVGUARD=0
+options 	PAX_MPROTECT=0
+options 	PAX_ASLR=0
+# Diagnostics from debugging (storm alarm in interrupt path, CIS output of the cards): enable for debugging
+options 	PB1400_INTR_DIAG	# like k41
+options 	PB1400_TREX_DIAG	# like k41

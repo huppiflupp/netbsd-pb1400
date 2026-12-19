@@ -1,0 +1,25 @@
+#	$NetBSD$
+#
+# Standard options for NetBSD/evbppc on the PowerBook 1400 (NuBus generation)
+
+machine		evbppc powerpc
+include		"conf/std"
+
+options 	PPC_OEA		# PowerPC 603e
+makeoptions 	PPCDIR="oea"
+
+options 	EXEC_ELF32
+options 	EXEC_SCRIPT
+options 	EVBPPC_HAS_MBR
+
+options 	VMSWAP_DEFAULT_PLAINTEXT	# slow CPU
+
+options 	INTSTK=0x2000
+
+makeoptions	TEXTADDR=0x200000	# BootX places the kernel on NuBus PowerBooks at 2 MB
+makeoptions 	EXTRA_LINKFLAGS="-q"
+makeoptions	BOARDTYPE="pb1400"
+
+options 	PPC_INTR_IMPL="<powerpc/intr.h>"
+
+include		"arch/evbppc/conf/files.pb1400"

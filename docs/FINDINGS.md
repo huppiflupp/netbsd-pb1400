@@ -1,0 +1,137 @@
+# Findings: problems solved on the way
+
+Symptom → cause → fix, in roughly the order they came up. Most real-hardware problems were invisible
+in the emulator; the lesson for anyone touching this machine is to ask for every hardware behaviour
+"what does MAME *not* model here?".
+
+## Booting on the real machine
+
+**The kernel never started after "Starting kernel…".**
+Under Mac OS with virtual memory on, a buffer's logical address is not its physical address, and
+`GetPhysical` failed with -623 even for a locked buffer. stage2 now translates addresses itself while
+Mac OS's MMU setup is still active: data BATs first, then the hashed page table from SDR1 (primary
+and secondary hash), each page must be mapped and physically contiguous; then `rfi` to the physical
+address with the MMU off. A RAM map for the kernel is built by scanning 4 KB pages and grouping them
+by (physical − logical) offset.
+
+**Three progress bars, then nothing (data cache).**
+`locore.S` turned off the I- and D-cache on entry without flushing the D-cache. The first stores
+(boot_infos pointer, magic) stayed in the cache, and re-enabling the cache later revived stale dirty
+Mac OS lines. Fix: `dcbf` after those stores and set `HID0_DCFI` (flash invalidate) together with
+`ICFI`. MAME has no cache model, so this never showed up there.
+
+**Seven bars, no text.** Until the framebuffer console attaches, output only went to the serial
+port. An early framebuffer console (`earlycons.c`, Spleen 8×16, `dcbf` after each pixel row) now
+shows everything from the first printf, including early panics.
+
+**Hang at `pbpmu0`.** The PMU handshake on the 1400 runs through pseudo-VIA2 port B (PB2 = request,
+PB1 = acknowledge), like on 68k PowerBooks, not through VIA1 PB3/PB4. The emulator connected both,
+so it worked there. Every handshake edge now has a 50 ms timeout.
+
+**Silent hang with a frozen clock (interrupt storm, ICR = 0x80).** The real Whitney keeps the
+pending bit set with level 0 until it is acknowledged with 0x80. The driver treated level 0 as
+masked and did not acknowledge, so the interrupt came back immediately (≈260 000/s). Fix: ack and
+ignore level 0. MAME clears the bit by itself.
+
+**Machine check in `bsw1` right after `atabus0`.** The expansion bay IDE channel (0x50F1A080) did
+not respond (flaky hardware or an empty bay); the first write from `wdcprobe` caused a machine check.
+`wdc_pb_match` now probes the status register and the drive select under `setfault()` (like
+`badaddr()`) and skips the channel if it faults. Note: the framebuffer console wraps instead of
+scrolling, so the panic lines at the top of a photo continue the bottom line.
+
+## Interrupts
+
+**Lost interrupts on the shared slot line.** IDE (Baboon) and PC Card (TREX) share the VIA2 CA1
+"slot" line, and CA1 latches edges only. While one source holds the line, a second one creates no
+new edge. Symptoms: `lost interrupt` on the internal disk (11 KB/s), sluggish system. Fixes:
+read the slot flags (VIA2 port A) as levels and service every pending enabled source; serve slot
+sources round-robin; plus watchdogs (100 Hz callouts) in `wdc_pb`, `trex` and `pbpmu` that pick up
+a pending flag and mark the level pending via `pic_mark_pending()`.
+Result: internal disk 512-byte I/O 8 KB/s → 256 KB/s; backup over the network 12 KB/s → 640 KB/s.
+
+**Keyboard dead after boot.** The PMU interrupt (VIA1 CB1, level 1) was lost while level 2 was
+being serviced; the PMU then waits forever for an INT_ACK and sends nothing, not even key events.
+`pbpmu` now has a watchdog that checks the CB1 flag every 100 ms and fetches the event. On the real
+machine it triggered once after 165 s; afterwards >5000 PMU interrupts and a working keyboard.
+A generic fallback in `pic_m2` (check the VIA IFRs when the ICR shows nothing; re-arm a VIA source
+whose flag stays set across two ticks) is implemented and emulator-tested but not yet confirmed on
+the real machine.
+
+**Interrupt storm as soon as TREX exists (emulator).** A level-triggered slot source masked by
+`spl` keeps the line asserted. Fix: park the slot bit in the VIA2 IER while masked and re-enable it
+in `m2_enable_irq`. `pic_m2` also needs `PIC_FLAG_LEVEL_MASK`, otherwise `pic_handle_intr()` enables
+EE while the IDE line is still active and `wdcintr` runs twice.
+
+## Memory and CPU
+
+**Crash under disk load after about a minute** (corrupted UVM page queues). `CLEAR_RESERVATION` in
+`trap_subr.S` was only done on MULTIPROCESSOR kernels. An interrupt handler can leave a reservation
+behind (failed CAS without `stwcx.`), the interrupted `stwcx.` then succeeds with a stale value.
+Now the reservation is also cleared on uniprocessor kernels.
+
+**RAM above 32 MB via "floating" BATs only.** `oea_batinit` maps RAM in powers of two: with 48 MB,
+only 0–32 MB are in BAT0 and 32–48 MB are loaded on demand by `dsitrap`, which would be fatal in the
+middle of an exception prologue. `pb1400_ram_bat()` sizes BAT0 to the next power of two (64 MB).
+
+**Memory is slow, and that is the hardware.** Measured: 15 ns cache hit, 360–590 ns cache miss,
+1.2–2.1 µs cache + TLB miss (603e software table walk). Streaming read ≈ 40 MB/s, write 23 MB/s,
+memcpy 15 MB/s (70 ns FPM DRAM behind PBX at 33 MHz, ≈ 800 ns per 32-byte line). Using `dcbz` for
+large cacheable destinations in libc `memcpy`/`memset` gives +30 % / +60 %. Careful: `dcbz` on
+cache-inhibited memory (framebuffer) raises an alignment exception, so it is only used above a size
+threshold and never in libkern/standalone code.
+
+**Compiler flags.** `-mcpu=603e` brings nothing measurable for userland. `-Os` makes binaries 25 %
+smaller but CPU-bound programs slower (awk +35 %). Under `-Os` gcc outlines register restores into
+libgcc's `_restgpr_*_x`, which breaks `ld.elf_so` and rump; build libc and `ld.elf_so` with `-O2`.
+
+## PC Cards (TREX)
+
+**Card interrupt bit.** On real hardware the card interrupt is INTSTAT bit 6 (0x40), not bit 4 as
+in the Linux driver; the card IRQ enable (config bit 2) must only be set once a handler exists.
+TREX holds the card interrupt until it is acknowledged: write 0 to INTSTAT (+9) and to +7 for every
+socket on every interrupt, and write 0xff to +7, +3, +4, +5 when powering a card.
+
+**Attribute memory bit.** Config bit 5 (REG#) must only be set for the duration of an attribute
+access; NetBSD keeps the CCR window mapped for the life of the function. Each socket has its own
+bus_space tag that sets the bit around single accesses.
+
+**Bogus CIS / cards read as 00.** Powering a socket clears config bit 0, and without bit 0 the card
+returns only 00. Read-modify-write kept writing back the lost bit. Use a shadow copy of the config
+register and rewrite it once the card is ready. Even then, the 3C574-TX needs ≈300 ms after power-up
+before its CIS is valid.
+
+**Power cycling.** After `pcmcia_function_disable` cut the power, the CF card never came back. The
+socket now stays powered while a card is inserted; only the card IRQ is turned off.
+
+**3C574 read back the last written value.** `trex_io_alloc` must set `pih->ioh` already;
+`if_ep_pcmcia` copies the handle before `pcmcia_io_map()`.
+
+**Network performance.** ep0 runs at 100baseTX full duplex; ssh transfers reach ≈320–380 KB/s,
+limited by the crypto on the 133 MHz CPU.
+
+## Disk
+
+The Baboon IDE timing register is at 0x50F1A040; the ROM table for Gestalt 310 has PIO 0–4 =
+0x0485, 0x0284, 0x0143, 0x0142, 0x0142. Mac OS already leaves the fastest value (0x0142) set.
+Throughput ≈ 2.2 MB/s (≈900 ns per 16-bit word through PBX and Baboon); there is no DMA.
+
+The ROM ejects a PC Card CF card on every restart, so the root file system moved to the internal
+disk: the HFS partition was shrunk and an Apple partition named "NetBSD-root" added; the kernel
+finds it via `root=NAME=NetBSD-root` (dk1 via the Apple partition map wedge).
+
+## Emulator (MAME) notes
+
+- The ROM needs machine ID 0x0A07 at 0x5FFFFFF8 to select the PowerBook 1400 product record
+  (0x0904 selects the Duo 2300 record, with no bay and no PC Card).
+- The PMU high-level emulation must know the smart-battery commands (0x6F, 0x63), the PRAM write
+  format (offset, length, data), the PMU firmware download (`e1 "BORG"`, 32 KB) and answer `e2`
+  with 0x62 afterwards, and report the media bay module ID via command 0x4D (3 = ATA, 7 = empty).
+- The pseudo-VIA2 decodes registers from A9–A12 over the whole 0x2000 block.
+- The PPC DRC translated user-mode instruction fetches like supervisor fetches (NetBSD's supervisor
+  BAT then mapped them) – fixed in the frontend.
+- Performance: a reuse cache keyed by physical page and a high-water mark for dynamic TLB flushes
+  took the emulator from 60–90 % to ≈940 % real time.
+
+What the emulator still does not model (and why bugs reached the real machine): caches, the ICR
+holding behaviour, CA1/CB1 edge-only latching with lost edges, card power-up timing, and machine
+checks from silent devices.

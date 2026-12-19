@@ -1,0 +1,51 @@
+#	$NetBSD$
+#
+# Device lines for PB1400. Drivers are added here gradually
+# (included by PB1400).
+
+# SCC: Channel A = serial port (console), Channel B = second port
+zsc0		at mainbus0
+zstty*		at zsc0		channel ?
+
+# Power manager (PMU): real-time clock (todr), power off, restart, ADB bus
+pbpmu0		at mainbus0
+
+# ADB (Apple Desktop Bus) via the PMU: keyboard and mouse/trackpad
+nadb*		at adb_bus?
+adbkbd*		at nadb?
+wskbd*		at wskbddev? console ?
+adbms*		at nadb?
+wsmouse*		at wsmousedev?
+
+# Baboon-IDE: internal connector and expansion bay
+wdc0		at mainbus0			# IDE internal
+wdc1		at mainbus0			# IDE expansion bay
+atabus*	at ata?
+wd*		at atabus? drive ?
+atapibus*	at atapi?
+cd*		at atapibus? drive ?
+
+# NCR 53C80 (SCSI), own SCSI-ID 7
+pbsbc0		at mainbus0
+scsibus*		at scsi?
+sd*		at scsibus? target ? lun ?
+cd*		at scsibus? target ? lun ?
+
+# TREX PCMCIA controller, bay 0/1
+trex0		at mainbus0
+pcmcia*		at trex?
+
+# LCD controller ECSC: framebuffer 800x600x8, second console
+ecscfb0		at mainbus0
+wsdisplay*		at wsemuldisplaydev?
+
+# Cards for the pcmciabus (MI driver from dev/pcmcia/files.pcmcia)
+ne*		at pcmcia? function ?	# NE2000-compatible Ethernet
+ep*		at pcmcia? function ?	# 3Com 3c589/3c562 Ethernet
+com*		at pcmcia? function ?	# Modems and serial cards
+wdc*		at pcmcia? function ?		# PCMCIA-IDE with card IRQ (since 2026-12-18; polling was flags 1)
+# wi (WaveLAN, WEP only) removed: pulls the entire 802.11 stack into the kernel
+
+# MII/PHY helper
+ukphy*		at mii? phy ?		# generic unknown PHYs
+tqphy*		at mii? phy ?		# TDK 78Q2120 (3Com 3C574-TX)
