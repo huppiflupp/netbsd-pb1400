@@ -141,6 +141,7 @@ extern struct bootx_info pb1400_bi;	/* Copy, in machdep.c */
 extern char pb1400_cmdline[];
 extern bool pb1400_fbcons;		/* display is console (without console=serial) */
 extern uint32_t pb1400_cpu_hz;		/* CPU clock (HID1 PLL or pclk=), 0 = unknown */
+extern int pb1400_vram_guarded;		/* VRAM WIMG: 1 = I+G (default), 0 = I only */
 int md_procfs_cpuinfo(char *, size_t *);	/* /proc/cpuinfo, cpu.c */
 extern struct powerpc_bus_space pb1400_mem_tag;
 extern struct powerpc_bus_space pb1400_le_tag;	/* PC Card window */

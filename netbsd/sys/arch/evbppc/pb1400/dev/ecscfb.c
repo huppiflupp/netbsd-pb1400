@@ -250,8 +250,14 @@ ecscfb_mmap(void *v, void *vs, off_t off, int prot)
 {
 	struct ecscfb_softc *sc = v;
 
-	/* Framebuffer from offset 0 (X11 wsfb), uncached like in the kernel */
+	/*
+	 * Framebuffer from offset 0 (X11 wsfb), uncached like in the kernel.
+	 * Guarded (PTE WIMG = I+G) unless machdep.vram_guarded=0 /
+	 * PB1400_VRAM_NOGUARD: then I only (PMAP_MD_PREFETCHABLE).  Applies
+	 * to mappings faulted in after the switch (restart X).
+	 */
 	if (off < 0 || off >= sc->sc_fbsize)
 		return -1;
-	return bus_space_mmap(sc->sc_bst, sc->sc_fbpa, off, prot, 0);
+	return bus_space_mmap(sc->sc_bst, sc->sc_fbpa, off, prot,
+	    pb1400_vram_guarded ? 0 : BUS_SPACE_MAP_PREFETCHABLE);
 }

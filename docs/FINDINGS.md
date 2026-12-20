@@ -80,7 +80,30 @@ large cacheable destinations in libc `memcpy`/`memset` gives +30 % / +60 %. Care
 cache-inhibited memory (framebuffer) raises an alignment exception, so it is only used above a size
 threshold and never in libkern/standalone code.
 
-**Compiler flags.** `-mcpu=603e` brings nothing measurable for userland. `-Os` makes binaries 25 %
+**There is a 128 KB board-level L2, and it is on.** A pointer chase in random order shows 15 ns up to
+16 KB (L1), ~340 ns for 20–64 KB (L2) and ~660 ns from 256 KB (DRAM). Above 64 KB the L2 hit rate
+dropped: it is physically indexed and direct-mapped, while NetBSD coloured pages for the L1 only
+(16 KB / 4 ways = one colour). `options PB1400_L2_COLORS=32` calls `uvm_page_recolor(32)`:
+96–128 KB working sets went from 466–558 ns to 400–410 ns per miss.
+
+**IBAT1 was a duplicate of IBAT0.** The 601-only "restore fixed BATs" tail of the kernel-entry
+macro was patched out only inside `trapstart`..`trapend`; the copies in the external-interrupt and
+decrementer vectors stayed live, so every interrupt from user mode loaded IBAT1 with IBAT0. Two
+valid overlapping BATs are a programming error with undefined results on the 603e (manual 5.3).
+Fixed; a candidate for rare hangs seen earlier.
+
+**TLB.** I/O (0x50000000) and VRAM (0x60000000) are mapped by DBATs, so drivers never take TLB
+misses there. The 603 TLB miss handlers now skip the CTR save/restore when the first PTE of the
+primary PTEG hits. Hash table size stays at 8192 PTEGs (4096: slot-0 hits drop from ~58 % to ~20 %).
+Mapping the VRAM cache-inhibited but not guarded (`sysctl machdep.vram_guarded=0`) gave no gain
+under X (x11perf within noise; X draws via the shadow framebuffer anyway), so the default stays.
+
+**Hardware health check** (to rule out 30-year-old parts): 12 MB RAM test with 40 patterns × 3
+passes, two full reads of the disk with identical checksums, and 380 MB over the 3C574 PC Card in
+parallel – no errors, no lost interrupts, no machine checks.
+
+**Compiler flags.** `-mcpu=603e` brings nothing measurable for userland (measured on the real
+machine too: shell, awk, gzip, bzip2, sort, sed, openssl within ±4 %; the CPU waits for memory). `-Os` makes binaries 25 %
 smaller but CPU-bound programs slower (awk +35 %). Under `-Os` gcc outlines register restores into
 libgcc's `_restgpr_*_x`, which breaks `ld.elf_so` and rump; build libc and `ld.elf_so` with `-O2`.
 
@@ -132,6 +155,11 @@ finds it via `root=NAME=NetBSD-root` (dk1 via the Apple partition map wedge).
 - Performance: a reuse cache keyed by physical page and a high-water mark for dynamic TLB flushes
   took the emulator from 60–90 % to ≈940 % real time.
 
-What the emulator still does not model (and why bugs reached the real machine): caches, the ICR
-holding behaviour, CA1/CB1 edge-only latching with lost edges, card power-up timing, and machine
-checks from silent devices.
+Real-hardware behaviour that let bugs slip past the emulator is now modelled behind `PB_REAL=1`
+(or separate switches), each checked with an old kernel that failed on the real machine and a later
+one that works: Whitney ICR edge latching, edge-only slot line on VIA2 CA1, CIS invalid for 300 ms
+after power-on, machine check from a silent media bay, PMU handshake wired only via VIA2, PC Card
+REG# honoured for I/O, latched TREX card interrupt, PC Card Vcc reaching the card, PMU power reply
+bytes. Opt-in: IDE PIO at ~900 ns per word, silent serial line, CF eject on reboot, and an
+unproven "winner" ICR rule that reproduces a keyboard death seen with one kernel. Still not
+modelled: caches and memory timing.

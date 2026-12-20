@@ -15,12 +15,12 @@ index 75f1aa61..f2785d18 100644
  	}
 diff --git a/src/devices/bus/pccard/ne2000pcc.cpp b/src/devices/bus/pccard/ne2000pcc.cpp
 new file mode 100644
-index 00000000..b8a9626a
+index 00000000..c5b5331b
 --- /dev/null
 +++ b/src/devices/bus/pccard/ne2000pcc.cpp
 @@ -0,0 +1,192 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +/***************************************************************************
 +
 +    NE2000-compatible PC Card (DP8390 + 16 KB buffer), CIS like D-Link DE-660.
@@ -213,12 +213,12 @@ index 00000000..b8a9626a
 +}
 diff --git a/src/devices/bus/pccard/ne2000pcc.h b/src/devices/bus/pccard/ne2000pcc.h
 new file mode 100644
-index 00000000..a3eda862
+index 00000000..1dd26cf1
 --- /dev/null
 +++ b/src/devices/bus/pccard/ne2000pcc.h
 @@ -0,0 +1,46 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +#ifndef MAME_BUS_PCCARD_NE2000PCC_H
 +#define MAME_BUS_PCCARD_NE2000PCC_H
 +
@@ -265,12 +265,12 @@ index 00000000..a3eda862
 +#endif // MAME_BUS_PCCARD_NE2000PCC_H
 diff --git a/src/devices/bus/pccard/pb_cfcard.cpp b/src/devices/bus/pccard/pb_cfcard.cpp
 new file mode 100644
-index 00000000..079295c7
+index 00000000..44652dfb
 --- /dev/null
 +++ b/src/devices/bus/pccard/pb_cfcard.cpp
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,284 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +/*
 +    CompactFlash card in passive PCMCIA adapter (PC Card ATA)
 +
@@ -327,6 +327,26 @@ index 00000000..079295c7
 +	save_item(NAME(m_csr));
 +	save_item(NAME(m_prr));
 +	save_item(NAME(m_ata_irq));
++
++	{
++		const char *r = getenv("PB_REAL");
++		unsigned ms = (r && !strcmp(r, "1")) ? 50 : 0;
++		if (const char *p = getenv("PB_CF_POWERUP_MS"))
++			ms = strtoul(p, nullptr, 0);
++		m_powerup = attotime::from_msec(ms);
++		unsigned d = 0;   // 0 = any power cycle (the evidence says nothing about the off time)
++		if (const char *p = getenv("PB_CF_DISCHARGE_MS"))
++			d = strtoul(p, nullptr, 0);
++		m_discharge = attotime::from_msec(d);
++		const char *f = getenv("PB_CF_SHORT_CYCLE_FAIL");
++		m_short_cycle_fail = f && !strcmp(f, "1");
++	}
++	m_off_time = attotime::zero;
++	m_ready_at = attotime::zero;
++	save_item(NAME(m_vcc_model));
++	save_item(NAME(m_powered));
++	save_item(NAME(m_dead));
++	save_item(NAME(m_was_on));
 +
 +	m_cd1_cb(0);   // Card inserted (CD active low)
 +	m_cd2_cb(0);
@@ -389,9 +409,54 @@ index 00000000..079295c7
 +	}
 +}
 +
++void pb_cfcard_device::vcc_w(int state)
++{
++	const bool on = state != 0;
++	if (m_vcc_model && on == m_powered)
++		return;
++	m_vcc_model = true;
++	m_powered = on;
++	if (!on)
++	{
++		m_off_time = machine().time();
++		cf_device_base::device_reset();
++		m_cor = 0;
++		m_csr = 0;
++		m_ata_irq = 0;
++		update_ireq();
++		return;
++	}
++	cf_device_base::device_reset();
++	m_cor = 0;
++	m_csr = 0;
++	m_ata_irq = 0;
++	update_ireq();
++	m_ready_at = machine().time() + m_powerup;
++	if (m_short_cycle_fail && m_was_on && !m_dead &&
++			(m_discharge == attotime::zero || machine().time() - m_off_time < m_discharge))
++	{
++		m_dead = true;
++		osd_printf_info("pb_cfcard: Vcc on again %.1f ms after off: ATA part stays without DRDY (PB_CF_SHORT_CYCLE_FAIL)\n",
++				(machine().time() - m_off_time).as_double() * 1000);
++	}
++	m_was_on = true;
++}
++
++// ATA task file usable? Without the supply model always.
++bool pb_cfcard_device::ata_ready()
++{
++	return !m_vcc_model || (m_powered && !m_dead && machine().time() >= m_ready_at);
++}
++
 +uint16_t pb_cfcard_device::regs_read(offs_t offset, uint16_t mem_mask)
 +{
 +	const unsigned port = (offset << 1) & 0x0f;
++	if (!ata_ready())
++	{
++		// busy while powering up, no DRDY/BSY when dead, float without Vcc
++		const uint8_t st = !m_powered ? 0xff : m_dead ? 0x00 : 0x80;
++		return st | (st << 8);
++	}
 +	// 16-bit access to the data register (0 or duplicate 8): one ATA data word
 +	if ((port == 0 || port == 8) && mem_mask == 0xffff)
 +	{
@@ -408,6 +473,8 @@ index 00000000..079295c7
 +void pb_cfcard_device::regs_write(offs_t offset, uint16_t data, uint16_t mem_mask)
 +{
 +	const unsigned port = (offset << 1) & 0x0f;
++	if (!ata_ready())
++		return;
 +	if ((port == 0 || port == 8) && mem_mask == 0xffff)
 +	{
 +		command_w(0, data, 0xffff);
@@ -443,6 +510,8 @@ index 00000000..079295c7
 +
 +uint16_t pb_cfcard_device::read_reg(offs_t offset, uint16_t mem_mask)
 +{
++	if (m_vcc_model && !m_powered)
++		return 0xffff;
 +	// offset = word address in attribute memory; only even bytes are valid
 +	switch (offset)
 +	{
@@ -458,6 +527,8 @@ index 00000000..079295c7
 +
 +void pb_cfcard_device::write_reg(offs_t offset, uint16_t data, uint16_t mem_mask)
 +{
++	if (m_vcc_model && !m_powered)
++		return;
 +	if (!ACCESSING_BITS_0_7)
 +		return;
 +	switch (offset)
@@ -484,12 +555,12 @@ index 00000000..079295c7
 +}
 diff --git a/src/devices/bus/pccard/pb_cfcard.h b/src/devices/bus/pccard/pb_cfcard.h
 new file mode 100644
-index 00000000..3bf333df
+index 00000000..bbd752a8
 --- /dev/null
 +++ b/src/devices/bus/pccard/pb_cfcard.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,70 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +#ifndef MAME_BUS_PCCARD_PB_CFCARD_H
 +#define MAME_BUS_PCCARD_PB_CFCARD_H
 +
@@ -512,6 +583,7 @@ index 00000000..3bf333df
 +	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
 +	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) override;
 +	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual void vcc_w(int state) override;
 +
 +protected:
 +	virtual void device_start() override ATTR_COLD;
@@ -536,6 +608,22 @@ index 00000000..3bf333df
 +	uint8_t m_csr;      // Configuration and Status Register
 +	uint8_t m_prr;      // Pin Replacement Register
 +	int m_ata_irq;
++
++	// Supply model, active once the controller reports Vcc (pb_trex with PB_PCCARD_VCC / PB_REAL):
++	// without Vcc the card is reset and does not answer; after Vcc on the ATA part is busy
++	// (status 0x80) for PB_CF_POWERUP_MS (PB_REAL default 50, a guess). CIS/COR stay readable.
++	// PB_CF_SHORT_CYCLE_FAIL=1: optional fault profile of the real CF card (observed 2026-12-18:
++	// CF never reports DRDY again after detection): once the card was powered and initialised, a
++	// later Vcc off/on leaves the ATA part without DRDY for good. PB_CF_DISCHARGE_MS=<ms> limits this
++	// to off times shorter than <ms> (default 0 = any off time; the real off time is not known).
++	bool m_vcc_model = false;
++	bool m_powered = true;
++	bool m_dead = false;
++	bool m_was_on = false;
++	attotime m_off_time, m_ready_at;
++	attotime m_powerup, m_discharge;
++	bool m_short_cycle_fail = false;
++	bool ata_ready();
 +};
 +
 +DECLARE_DEVICE_TYPE(PCCARD_PB_CF, pb_cfcard_device)
@@ -590,7 +678,7 @@ index f90d0151..8f82d48d 100644
  {
  	m_cd1_cb(state);
 diff --git a/src/devices/bus/pccard/pccard.h b/src/devices/bus/pccard/pccard.h
-index 3c302ab0..8aff46ae 100644
+index 3c302ab0..78203e07 100644
 --- a/src/devices/bus/pccard/pccard.h
 +++ b/src/devices/bus/pccard/pccard.h
 @@ -18,6 +18,10 @@ public:
@@ -604,7 +692,15 @@ index 3c302ab0..8aff46ae 100644
  	// 16-bit byte swapped trampolines
  	uint16_t read_memory_swap(offs_t offset, uint16_t mem_mask = 0xffff) { return swapendian_int16(read_memory(offset, swapendian_int16(mem_mask))); }
  	uint16_t read_reg_swap(offs_t offset, uint16_t mem_mask = 0xffff) { return swapendian_int16(read_reg(offset, swapendian_int16(mem_mask))); }
-@@ -35,6 +39,7 @@ public:
+@@ -30,11 +34,15 @@ public:
+ 	void write_memory_byte(offs_t offset, uint8_t data) { write_memory(offset >> 1, data << (BIT(offset, 0) * 8), 0xff << (BIT(offset, 0) * 8)); }
+ 	void write_reg_byte(offs_t offset, uint8_t data) { write_reg(offset >> 1, data << (BIT(offset, 0) * 8), 0xff << (BIT(offset, 0) * 8)); }
+ 
++	// socket supply voltage from the controller (1 = on); default: card ignores it
++	virtual void vcc_w(int state) { }
++
+ 	auto cd1() { return m_cd1_cb.bind(); }
+ 	auto cd2() { return m_cd2_cb.bind(); }
  	auto bvd1() { return m_bvd1_cb.bind(); }
  	auto bvd2() { return m_bvd2_cb.bind(); }
  	auto wp() { return m_wp_cb.bind(); }
@@ -612,7 +708,7 @@ index 3c302ab0..8aff46ae 100644
  
  protected:
  	device_pccard_interface(const machine_config &mconfig, device_t &device);
-@@ -76,6 +81,7 @@ protected:
+@@ -76,6 +84,7 @@ protected:
  	devcb_write_line m_bvd1_cb;
  	devcb_write_line m_bvd2_cb;
  	devcb_write_line m_wp_cb;
@@ -620,17 +716,18 @@ index 3c302ab0..8aff46ae 100644
  };
  
  class pccard_slot_device :
-@@ -97,6 +103,9 @@ public:
+@@ -97,6 +106,10 @@ public:
  	virtual uint16_t read_reg(offs_t offset, uint16_t mem_mask = ~0) override;
  	virtual void write_memory(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
  	virtual void write_reg(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
 +	virtual uint16_t read_io(offs_t offset, uint16_t mem_mask = ~0) override;
 +	virtual void write_io(offs_t offset, uint16_t data, uint16_t mem_mask = ~0) override;
++	virtual void vcc_w(int state) override { if (m_dev) m_dev->vcc_w(state); }
 +	bool present() const { return m_dev != nullptr; }
  
  protected:
  	virtual void device_config_complete() override;
-@@ -107,6 +116,7 @@ protected:
+@@ -107,6 +120,7 @@ protected:
  	void update_bvd1(int state);
  	void update_bvd2(int state);
  	void update_wp(int state);
@@ -1304,12 +1401,12 @@ index 00000000..82a2e99a
 +#endif  /* MAME_APPLE_ECSC_H */
 diff --git a/src/mame/apple/macpb1400.cpp b/src/mame/apple/macpb1400.cpp
 new file mode 100644
-index 00000000..70962d5c
+index 00000000..ac5e2548
 --- /dev/null
 +++ b/src/mame/apple/macpb1400.cpp
-@@ -0,0 +1,1031 @@
+@@ -0,0 +1,1260 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +/****************************************************************************
 +
 +    macpb1400.cpp
@@ -1432,6 +1529,7 @@ index 00000000..70962d5c
 +		m_easc(*this, "easc"),
 +		m_trex(*this, "trex"),
 +		m_pmu(*this, "pmu"),
++		m_serial(*this, "serial"),
 +		m_rom(*this, "bootrom"),
 +		// Line states: zero here instead of in machine_start, because the devices
 +		// report their levels already in their device_start (before machine_start).
@@ -1459,6 +1557,7 @@ index 00000000..70962d5c
 +	void asc_irq(int state);
 +	required_device<pb_trex_device> m_trex;
 +	required_device<pb_pmu_device> m_pmu;
++	required_device<rs232_port_device> m_serial;
 +	int m_pmu_ack = 1;
 +	u16 m_machine_id = 0x0a07;   // Machine ID, see id_r
 +	required_region_ptr<u64> m_rom;
@@ -1467,6 +1566,53 @@ index 00000000..70962d5c
 +	u8 m_ipl_pending;           // Bitmask of pending levels (1 << ipl)
 +	u8 m_icr;                   // last read/written ICR
 +	u8 m_icr_mask = 0;          // ICR bits 3-5: Mask level (the ROM writes the current level there)
++	// Real-hardware behaviour (PB_REAL=1 switches all of these on):
++	// PB_WHITNEY=edge: the Whitney latches only rising edges of the level lines into one pending bit,
++	//   which only an acknowledge (ICR write with bit 7) clears. A level whose line is already high when
++	//   the pending bit is acknowledged is not reported again (lost PMU / slot interrupts, real HW k49).
++	//   With level 0 the pending bit still stays set (ICR = 0x80) until acknowledged.
++	// PB_SLOT_EDGE=1: the shared slot line on pseudo-VIA2 CA1 sets its IFR bit only on an edge;
++	//   writing the bit to the IFR clears it.
++	// PB_BAY=silent: the expansion bay IDE channel does not answer; accesses cause a machine check.
++	bool m_whitney_edge = false;
++	bool m_icr_pending = false;
++	// PB_WHITNEY_RULE (only with PB_WHITNEY=edge), unproven test models for how the pending bit is set
++	// and which level the ICR shows (hypotheses from an analysis of 2026-12-19):
++	//   raw     (default): every newly rising source line sets pending; ICR shows the highest live level
++	//   encoded: only a rise of the highest live level sets pending (priority encoder in front of PBX)
++	//   winner : every rising line sets pending and stores the highest live level at that moment; the
++	//            ICR shows that stored level while its line is still high, otherwise 0 (keeps ICR 0x80)
++	enum { WR_RAW, WR_ENCODED, WR_WINNER } m_whitney_rule = WR_RAW;
++	u8 m_icr_winner = 0;
++	int icr_level() const;
++	bool m_slot_edge = false;
++	bool m_slot_line = false;
++	bool m_bay_silent = false;
++	// PB_PMU_WIRING=via2 (PB_REAL=1): PMU handshake only on pseudo-VIA2 PB2 (TREQ) / PB1 (TACK), the
++	// real wiring (ROM analysis, k14). legacy-both (default without PB_REAL): request = VIA1 PB4 AND
++	// VIA2 PB2, TACK also on VIA1 PB3 (kept the pre-k14 NetBSD driver working in MAME only).
++	bool m_pmu_via2_only = false;
++	// PB_IRQ_SCENARIO=pmu-before-ack: deterministic test fixture. From PB_IRQ_SCENARIO_FROM (emulated s)
++	// on, the PMU holds a new event until the next ICR acknowledge and signals it just before the
++	// acknowledge clears the Whitney pending bit (PB_IRQ_SCENARIO_COUNT times, default 1, -1 = always;
++	// without an acknowledge within PB_IRQ_SCENARIO_HOLD_MS, default 50, the event is signalled normally).
++	// A controlled event order, not a claim about the real cause of the k49 keyboard loss.
++	bool m_scn_pmu_before_ack = false;
++	// PB_IDE_PIO_NS=<ns> (opt-in, e.g. 900): bus time per 16-bit ATA data word through PBX and Baboon,
++	// charged to the CPU (real HW: ~2.2 MB/s = ~900 ns per word). 0 = free (old behaviour).
++	// Not part of PB_REAL: with 900 ns the Mac OS 7.6 ROM start stalls at the "Welcome"/startup screen
++	// (100 ns is fine), which the real machine does not do, so this crude model is not trusted yet.
++	int m_pio_word_cycles = 0;
++	u64 m_pio_words = 0;
++	// PB_IDE_TIMING_REG=1 (PB_REAL=1): Baboon ATA timing register at 0x50f1a040 (16 bit), stored and read
++	// back, no decoding of the bit fields (unknown). Direct boot presets 0x0142, the value Mac OS left
++	// on the real machine (k42 sysctl hw.wdc_pb_timing = 322).
++	bool m_ata_timing_reg = false;
++	u16 m_ata_timing = 0;
++	// PB_SCC_PATH=line-off: test profile for the silent serial port of the real machine (cause unknown):
++	// the SCC runs normally, but its TXD never reaches the connector (line driver off). Not in PB_REAL.
++	bool m_scc_line_off = false;
++	u64 m_scc_tx_edges = 0;
 +	void update_irq_line();
 +	u8 m_via2_ifr, m_via2_ier;  // Pseudo-VIA2
 +	u8 m_slot_pending;          // active-high internally, inverted externally (ANH)
@@ -1515,6 +1661,15 @@ index 00000000..70962d5c
 +	u32 bay_data_r(offs_t offset, u32 mem_mask);
 +	void bay_data_w(offs_t offset, u32 data, u32 mem_mask);
 +	void bay_irq(int state);
++	void pio_wait()
++	{
++		// one 16-bit bus transaction through PBX and Baboon (PB_IDE_PIO_NS)
++		if (m_pio_word_cycles && !machine().side_effects_disabled())
++		{
++			m_maincpu->adjust_icount(-m_pio_word_cycles);
++			m_pio_words++;
++		}
++	}
 +	u8 baboon_r(offs_t offset);
 +	void baboon_w(offs_t offset, u8 data);
 +
@@ -1556,7 +1711,78 @@ index 00000000..70962d5c
 +	// instruction against memory when entering a block. NetBSD loads new code under memory pressure
 +	// into reusable pages; identical function prologues would then allow stale code to run
 +	// (random memory corruption, panics only under load).
-+	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS);
++	auto env_on = [] (const char *name, const char *value) {
++		const char *v = getenv(name);
++		return v && (!value || !strcmp(v, value));
++	};
++	const bool real = env_on("PB_REAL", "1");
++	m_whitney_edge = real ? !env_on("PB_WHITNEY", "level") : env_on("PB_WHITNEY", "edge");
++	m_slot_edge = real ? !env_on("PB_SLOT_EDGE", "0") : env_on("PB_SLOT_EDGE", "1");
++	m_bay_silent = env_on("PB_BAY", "silent");
++	if (env_on("PB_WHITNEY_RULE", "encoded")) m_whitney_rule = WR_ENCODED;
++	else if (env_on("PB_WHITNEY_RULE", "winner")) m_whitney_rule = WR_WINNER;
++	if (m_whitney_edge && m_whitney_rule != WR_RAW)
++		osd_printf_info("macpb1400: Whitney pending rule %s (test model)\n", m_whitney_rule == WR_ENCODED ? "encoded" : "winner");
++	m_pmu_via2_only = real ? !env_on("PB_PMU_WIRING", "legacy-both") : env_on("PB_PMU_WIRING", "via2");
++	if (m_pmu_via2_only)
++		osd_printf_info("macpb1400: PMU handshake only on pseudo-VIA2 PB2/PB1\n");
++	if (env_on("PB_IRQ_SCENARIO", "pmu-before-ack"))
++	{
++		m_scn_pmu_before_ack = true;
++		const char *f = getenv("PB_IRQ_SCENARIO_FROM"), *c = getenv("PB_IRQ_SCENARIO_COUNT");
++		const double from = f ? atof(f) : 0.0;
++		const int count = c ? atoi(c) : 1;
++		const char *h = getenv("PB_IRQ_SCENARIO_HOLD_MS");
++		const int hold = h ? atoi(h) : 50;
++		m_pmu->hold_events(attotime::from_double(from), count, attotime::from_msec(hold));
++		osd_printf_info("macpb1400: IRQ scenario pmu-before-ack from %.1f s, %d time(s), hold up to %d ms\n", from, count, hold);
++	}
++	{
++		int ns = 0;
++		if (const char *p = getenv("PB_IDE_PIO_NS"))
++			ns = atoi(p);
++		m_pio_word_cycles = int(u64(ns) * m_maincpu->clock() / 1'000'000'000);
++		if (ns)
++			osd_printf_info("macpb1400: IDE PIO %d ns per 16-bit word (%d CPU cycles)\n", ns, m_pio_word_cycles);
++	}
++	m_ata_timing_reg = real ? !env_on("PB_IDE_TIMING_REG", "0") : env_on("PB_IDE_TIMING_REG", "1");
++	if (m_ata_timing_reg)
++		m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x50f1a040, 0x50f1a047,
++				read64s_delegate(*this, NAME([this] (offs_t offset, u64 mem_mask) -> u64 {
++					return u64(m_ata_timing) << 48;
++				})),
++				write64s_delegate(*this, NAME([this] (offs_t offset, u64 data, u64 mem_mask) {
++					const u16 m = u16(mem_mask >> 48);
++					m_ata_timing = (m_ata_timing & ~m) | (u16(data >> 48) & m);
++				})));
++	m_scc_line_off = env_on("PB_SCC_PATH", "line-off");
++	if (m_scc_line_off)
++		osd_printf_info("macpb1400: SCC channel A line driver off (PB_SCC_PATH=line-off)\n");
++	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate([this] () {
++		if (m_pio_word_cycles)
++			osd_printf_info("macpb1400: %llu IDE data words charged\n", (unsigned long long)m_pio_words);
++		if (m_scc_line_off)
++			osd_printf_info("macpb1400: SCC TXD changed %llu times, not passed to the connector\n", (unsigned long long)m_scc_tx_edges);
++	}));
++	if (m_whitney_edge || m_slot_edge || m_bay_silent)
++		osd_printf_info("macpb1400: Whitney %s, slot line %s, bay %s\n", m_whitney_edge ? "edge" : "level",
++				m_slot_edge ? "edge" : "level", m_bay_silent ? "silent" : "normal");
++
++	// PPCDRC_BUS_ERROR costs speed (every load/store checks the flag): only for the silent bay
++	m_maincpu->ppcdrc_set_options(PPCDRC_COMPATIBLE_OPTIONS | (m_bay_silent ? PPCDRC_BUS_ERROR : 0));
++	if (m_bay_silent)
++	{
++		// whole channel (data, task file, control block) ends with a bus error like on the real machine
++		m_maincpu->space(AS_PROGRAM).install_readwrite_handler(0x50f1a080, 0x50f1a0bf,
++				read64s_delegate(*this, NAME([this] (offs_t offset, u64 mem_mask) -> u64 {
++					if (!machine().side_effects_disabled())
++						m_maincpu->bus_error();
++					return ~u64(0);
++				})),
++				write64s_delegate(*this, NAME([this] (offs_t offset, u64 data, u64 mem_mask) {
++					m_maincpu->bus_error();
++				})));
++	}
 +
 +	// Split RAM into banks: 8 MB each (board + PC Card, 8 banks = 64 MB maximum); remainder in powers of two
 +	// 48 MB = 6 x 8 MB.
@@ -1636,6 +1862,9 @@ index 00000000..70962d5c
 +	save_item(NAME(m_ipl_pending));
 +	save_item(NAME(m_icr));
 +	save_item(NAME(m_icr_mask));
++	save_item(NAME(m_icr_pending));
++	save_item(NAME(m_icr_winner));
++	save_item(NAME(m_slot_line));
 +	save_item(NAME(m_via2_ifr));
 +	save_item(NAME(m_via2_ier));
 +	save_item(NAME(m_slot_pending));
@@ -1645,6 +1874,7 @@ index 00000000..70962d5c
 +	save_item(NAME(m_via1_pb));
 +	save_item(NAME(m_via2_pb));
 +	save_item(NAME(m_pbx));
++	save_item(NAME(m_ata_timing));
 +}
 +
 +void macpb1400_state::machine_reset()
@@ -1655,8 +1885,11 @@ index 00000000..70962d5c
 +	// because the device only reports changes.
 +	m_icr = 0;
 +	m_icr_mask = 0;
++	m_icr_pending = false;
 +	m_via2_ier = 0;
 +	m_via1_pb = 0xff;
++	// direct boot: the value Mac OS leaves in the Baboon timing register (PIO 3/4); the ROM writes it itself
++	m_ata_timing = (!m_rom_present || subdevice<quickload_image_device>("quickload")->exists()) ? 0x0142 : 0;
 +	update_via2();
 +	update_irq_line();
 +}
@@ -1676,26 +1909,52 @@ index 00000000..70962d5c
 +	if (old != m_ipl_pending)
 +	{
 +		LOGMASKED(LOG_IRQ, "IPL mask %02x\n", m_ipl_pending);
++		auto highest = [] (u8 m) { int l = 0; for (int i = 7; i > 0; i--) if (BIT(m, i)) { l = i; break; } return l; };
++		if (m_whitney_rule == WR_ENCODED)
++		{
++			if (highest(m_ipl_pending) > highest(old))
++				m_icr_pending = true;   // encoder output rose
++		}
++		else if (m_ipl_pending & ~old)
++		{
++			m_icr_pending = true;   // edge: only rising edges set the pending bit
++			if (m_whitney_rule == WR_WINNER)
++				m_icr_winner = highest(m_ipl_pending);
++		}
 +		update_irq_line();
 +	}
 +}
 +
 +// Line to CPU only if the highest pending level is above the mask level in the ICR
 +// (68k style; the ROM's nanokernel sets the mask to the currently handled level).
-+void macpb1400_state::update_irq_line()
++int macpb1400_state::icr_level() const
 +{
++	if (m_whitney_edge && m_whitney_rule == WR_WINNER)
++		return BIT(m_ipl_pending, m_icr_winner) ? m_icr_winner : 0;
 +	int level = 0;
 +	for (int i = 7; i > 0; i--)
 +		if (BIT(m_ipl_pending, i)) { level = i; break; }
-+	m_maincpu->set_input_line(PPC_IRQ, level > m_icr_mask ? ASSERT_LINE : CLEAR_LINE);
++	return level;
++}
++
++void macpb1400_state::update_irq_line()
++{
++	const int level = icr_level();
++	bool line;
++	if (m_whitney_edge)
++		line = m_icr_pending && (level == 0 || level > m_icr_mask);
++	else
++		line = level > m_icr_mask;
++	m_maincpu->set_input_line(PPC_IRQ, line ? ASSERT_LINE : CLEAR_LINE);
 +}
 +
 +u8 macpb1400_state::icr_r()
 +{
-+	u8 level = 0;
-+	for (int i = 7; i > 0; i--)
-+		if (BIT(m_ipl_pending, i)) { level = i; break; }
-+	m_icr = level ? (0x80 | level) : 0;
++	const u8 level = icr_level();
++	if (m_whitney_edge)
++		m_icr = m_icr_pending ? (0x80 | level) : 0;
++	else
++		m_icr = level ? (0x80 | level) : 0;
 +	return m_icr;
 +}
 +
@@ -1703,8 +1962,20 @@ index 00000000..70962d5c
 +{
 +	// 0x80 = Acknowledge. The sources are level-triggered; if still asserted afterwards
 +	// afterwards, the line stays asserted.
++	if ((data & 0x80) && m_scn_pmu_before_ack && m_pmu->event_held())
++	{
++		// fixture: the PMU event edge arrives just before this acknowledge
++		const u8 ipl_before = m_ipl_pending;
++		const bool pend_before = m_icr_pending;
++		m_pmu->release_held("before ICR acknowledge");
++		osd_printf_info("macpb1400 fixture: ICR write %02x, IPL lines %02x -> %02x, pending %d -> %d -> 0, "
++				"VIA1 IFR %02x IER %02x\n", data, ipl_before, m_ipl_pending, pend_before, m_icr_pending,
++				m_via1->read(via6522_device::VIA_IFR), m_via1->read(via6522_device::VIA_IER));
++	}
 +	m_icr = data;
 +	m_icr_mask = (data >> 3) & 7;
++	if (data & 0x80)
++		m_icr_pending = false;   // acknowledge: lines that are still high give no new edge
 +	update_irq_line();
 +}
 +
@@ -1715,7 +1986,15 @@ index 00000000..70962d5c
 +	else
 +		m_slot_pending &= ~SLOT_BABOON;
 +
-+	if (m_slot_pending)
++	if (m_slot_edge)
++	{
++		// CA1 sees the wired-OR slot line: a second source while the line is held gives no edge
++		const bool line = m_slot_pending != 0;
++		if (line && !m_slot_line)
++			m_via2_ifr |= V2_SLOTS;
++		m_slot_line = line;
++	}
++	else if (m_slot_pending)
 +		m_via2_ifr |= V2_SLOTS;
 +	else
 +		m_via2_ifr &= ~V2_SLOTS;
@@ -1777,7 +2056,10 @@ index 00000000..70962d5c
 +	if (log)
 +		osd_printf_info("REQ via1pb=%02x via2pb=%02x -> %d r24=%08x\n", m_via1_pb, m_via2_pb,
 +			BIT(m_via1_pb, 4) & BIT(m_via2_pb, 2), u32(m_maincpu->state_int(PPC_R24)));
-+	m_pmu->req_w(BIT(m_via1_pb, 4) & BIT(m_via2_pb, 2));
++	if (m_pmu_via2_only)
++		m_pmu->req_w(BIT(m_via2_pb, 2));
++	else
++		m_pmu->req_w(BIT(m_via1_pb, 4) & BIT(m_via2_pb, 2));
 +}
 +
 +// Pseudo-VIA2 at 0x50f02000, register step 0x200 like VIA1
@@ -1828,7 +2110,12 @@ index 00000000..70962d5c
 +		case 2:
 +			m_via2_ddrb = data;
 +			break;
-+		case 13:    // IFR: Sources are level-sensitive, writing has no effect
++		case 13:    // IFR: Sources are level-sensitive, writing has no effect (except the edge-latched slot bit)
++			if (m_slot_edge && (data & V2_SLOTS))
++			{
++				m_via2_ifr &= ~V2_SLOTS;
++				update_via2();
++			}
 +			break;
 +		case 14:
 +			if (data & 0x80)
@@ -1874,7 +2161,10 @@ index 00000000..70962d5c
 +
 +u8 macpb1400_state::via1_in_b()
 +{
-+	// PB3 = PMU acknowledgment (TACK, active low)
++	// PB3 = PMU acknowledgment (TACK, active low) - only in the legacy wiring; really TACK is VIA2 PB1
++	// and VIA1 PB3 reads high
++	if (m_pmu_via2_only)
++		return m_via1_pb | 0x08;
 +	return (m_via1_pb & ~0x08) | (m_pmu_ack ? 0x08 : 0);
 +}
 +
@@ -1925,36 +2215,60 @@ index 00000000..70962d5c
 +{
 +	u32 v = 0;
 +	if (ACCESSING_BITS_16_31)
++	{
++		pio_wait();
 +		v |= u32(m_ata->cs0_swap_r(0)) << 16;
++	}
 +	if (ACCESSING_BITS_0_15)
++	{
++		pio_wait();
 +		v |= m_ata->cs0_swap_r(0);
++	}
 +	return v;
 +}
 +
 +void macpb1400_state::ata_data_w(offs_t offset, u32 data, u32 mem_mask)
 +{
 +	if (ACCESSING_BITS_16_31)
++	{
++		pio_wait();
 +		m_ata->cs0_swap_w(0, data >> 16);
++	}
 +	if (ACCESSING_BITS_0_15)
++	{
++		pio_wait();
 +		m_ata->cs0_swap_w(0, data & 0xffff);
++	}
 +}
 +
 +u32 macpb1400_state::bay_data_r(offs_t offset, u32 mem_mask)
 +{
 +	u32 v = 0;
 +	if (ACCESSING_BITS_16_31)
++	{
++		pio_wait();
 +		v |= u32(m_bay->cs0_swap_r(0)) << 16;
++	}
 +	if (ACCESSING_BITS_0_15)
++	{
++		pio_wait();
 +		v |= m_bay->cs0_swap_r(0);
++	}
 +	return v;
 +}
 +
 +void macpb1400_state::bay_data_w(offs_t offset, u32 data, u32 mem_mask)
 +{
 +	if (ACCESSING_BITS_16_31)
++	{
++		pio_wait();
 +		m_bay->cs0_swap_w(0, data >> 16);
++	}
 +	if (ACCESSING_BITS_0_15)
++	{
++		pio_wait();
 +		m_bay->cs0_swap_w(0, data & 0xffff);
++	}
 +}
 +
 +// Baboon from 0x50f1a0d0: 0x00/01 control (16 bit; ROM "EnableBaboonATAControls" OR 0x10, 0x02 in),
@@ -2225,6 +2539,10 @@ index 00000000..70962d5c
 +	// Kernel parameters directly after the structure (empty = kernel defaults)
 +	w32(BI_PARAMSOFS, BI_STRUCTSIZE);
 +	w32(BI_TOTALSIZE, BI_STRUCTSIZE + 256);
++	// PB_CMDLINE="console=serial ...": kernel command line for tests (otherwise the kernel default)
++	if (const char *c = getenv("PB_CMDLINE"))
++		for (u32 j = 0; j < 255 && c[j]; j++)
++			space.write_byte(bi + BI_STRUCTSIZE + j, c[j]);
 +
 +	const u32 pc = phys(entry);
 +	m_maincpu->set_state_int(PPC_MSR, 0x00001000);   // ME, MMU off, vectors at 0
@@ -2270,12 +2588,20 @@ index 00000000..70962d5c
 +	m_pmu->ack().set([this] (int state) { m_pmu_ack = state; });
 +	m_pmu->acr().set([this] () -> u8 { return m_via1->read(via6522_device::VIA_ACR); });
 +	m_pmu->clr_cb1().set([this] (int state) { m_via1->write(via6522_device::VIA_IFR, 0x10); });
++	m_pmu->restart().set(m_trex, FUNC(pb_trex_device::restart_w));
 +
 +	// SCC: Channel A = serial port (Mini-DIN-8), Channel B = infrared
 +	SCC85C30(config, m_scc, IO_CLOCK / 4);
 +	m_scc->configure_channels(3'686'400, 3'686'400, 3'686'400, 3'686'400);
 +	m_scc->out_int_callback().set(FUNC(macpb1400_state::scc_irq));
-+	m_scc->out_txda_callback().set("serial", FUNC(rs232_port_device::write_txd));
++	m_scc->out_txda_callback().set([this] (int state) {
++		if (m_scc_line_off)
++		{
++			m_scc_tx_edges++;
++			return;   // line driver off: the connector stays idle (mark)
++		}
++		m_serial->write_txd(state);
++	});
 +	m_scc->out_dtra_callback().set("serial", FUNC(rs232_port_device::write_dtr));
 +	m_scc->out_rtsa_callback().set("serial", FUNC(rs232_port_device::write_rts));
 +
@@ -2341,12 +2667,12 @@ index 00000000..70962d5c
 +COMP( 1996, macpb1400, 0,      0,      macpb1400, macpb1400, macpb1400_state, empty_init, "Apple Computer", "PowerBook 1400cs", MACHINE_NOT_WORKING | MACHINE_NO_SOUND )
 diff --git a/src/mame/apple/pb_pmu.cpp b/src/mame/apple/pb_pmu.cpp
 new file mode 100644
-index 00000000..45fda81e
+index 00000000..e746b7e4
 --- /dev/null
 +++ b/src/mame/apple/pb_pmu.cpp
-@@ -0,0 +1,568 @@
+@@ -0,0 +1,649 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +/***************************************************************************
 +
 +    PG&E Powermanager for PowerBooks 5300/1400 – Protocol-level emulation.
@@ -2440,7 +2766,7 @@ index 00000000..45fda81e
 +pb_pmu_device::pb_pmu_device(const machine_config &mconfig, const char *tag, device_t *owner, uint32_t clock) :
 +	device_t(mconfig, PB_PMU, tag, owner, clock),
 +	device_nvram_interface(mconfig, *this),
-+	m_cb1_cb(*this), m_cb2_cb(*this), m_ack_cb(*this), m_acr_cb(*this, 0), m_clr_cb1_cb(*this),
++	m_cb1_cb(*this), m_cb2_cb(*this), m_ack_cb(*this), m_acr_cb(*this, 0), m_clr_cb1_cb(*this), m_restart_cb(*this),
 +	m_adbports(*this, "adbports")
 +{
 +}
@@ -2461,6 +2787,15 @@ index 00000000..45fda81e
 +	save_item(NAME(m_req));
 +	save_item(NAME(m_imask));
 +	save_item(NAME(m_pending));
++	save_item(NAME(m_signalled));
++	{
++		const char *r = getenv("PB_REAL"), *o = getenv("PB_PMU_ONE_EDGE");
++		m_one_edge = o ? !strcmp(o, "1") : (r && !strcmp(r, "1"));
++		const char *p = getenv("PB_PMU_POWER");
++		m_power_observed = p ? !strcmp(p, "observed") : (r && !strcmp(r, "1"));
++	}
++	save_item(NAME(m_held));
++	save_item(NAME(m_power_last));
 +	save_item(NAME(m_rtc_offset));
 +	save_item(NAME(m_pram));
 +}
@@ -2474,6 +2809,8 @@ index 00000000..45fda81e
 +	m_outpos = 0;
 +	m_imask = 0;
 +	m_pending = 0;
++	m_signalled = false;
++	m_held = false;
 +	m_event_data.clear();
 +	m_cb1_cb(1);
 +	m_ack_cb(1);
@@ -2590,9 +2927,42 @@ index 00000000..45fda81e
 +{
 +	if (!m_pending || m_state != ST_CMD || !m_req)
 +		return;
++	if (m_one_edge && m_signalled)
++		return;
++	if (m_held)
++		return;
++	if (m_hold_count != 0 && machine().time() >= m_hold_from)
++	{
++		// fixture: keep the event until the next ICR acknowledge (release_held)
++		m_held = true;
++		m_held_time = machine().time();
++		return;
++	}
++	m_fixture_event = false;
++	signal_event();
++}
++
++void pb_pmu_device::signal_event()
++{
++	m_signalled = true;
++	m_signal_time = machine().time();
 +	// falling edge on CB1 = interrupt request
 +	m_cb1_cb(0);
 +	m_cb1_cb(1);
++}
++
++void pb_pmu_device::release_held(const char *why)
++{
++	if (!m_held)
++		return;
++	m_held = false;
++	if (m_hold_count > 0)
++		m_hold_count--;
++	m_fixture_event = true;
++	m_fixture_n++;
++	osd_printf_info("PMU fixture: event %02x [%u] released %s after %.3f ms\n", m_pending, m_fixture_n, why,
++			(machine().time() - m_held_time).as_double() * 1000);
++	signal_event();
 +}
 +
 +void pb_pmu_device::post_event(uint8_t bits, const std::vector<uint8_t> &data)
@@ -2692,10 +3062,22 @@ index 00000000..45fda81e
 +			m_imask = m_in[0];
 +		break;
 +	case 0x78:   // Fetch interrupts
++		if (m_fixture_event)
++		{
++			osd_printf_info("PMU fixture: event %02x [%u] fetched by 0x78 after %.3f ms\n", m_pending, m_fixture_n,
++					(machine().time() - m_signal_time).as_double() * 1000);
++			m_fixture_event = false;
++		}
 +		r.push_back(m_pending);
 +		if (m_pending)
 +			r.insert(r.end(), m_event_data.begin(), m_event_data.end());
 +		m_pending = 0;
++		m_signalled = false;
++		if (m_held)
++		{
++			osd_printf_info("PMU fixture: held event fetched by 0x78 before it was signalled\n");
++			m_held = false;
++		}
 +		m_event_data.clear();
 +		break;
 +	case 0x20:   // ADB command: cmd, 0, length, data (or 0, 0x86, poll mask = autopoll on)
@@ -2708,8 +3090,19 @@ index 00000000..45fda81e
 +		logerror("PMU: Power off\n");
 +		machine().schedule_exit();
 +		break;
++	case 0x10:   // power control (PB1400: NetBSD hw.pbpmu_power0/1); meaning of the bits not known
++	case 0x11:
++		if (!m_in.empty())
++			m_power_last[m_cmd & 1] = m_in[0];
++		break;
++	case 0x18:   // power state: payload byte as read on the real machine (unchanged after 0x10 0x92)
++	case 0x19:
++		if (m_power_observed)
++			r = { uint8_t(m_cmd == 0x18 ? 0x04 : 0x07) };
++		break;
 +	case 0xd0:   // CPU reset
 +		logerror("PMU: Restart\n");
++		m_restart_cb(1);
 +		machine().schedule_soft_reset();
 +		break;
 +	case 0xe1:   // "BORG": afterwards the ROM transfers the 32-KB image of the PMU firmware (68HC05 code,
@@ -2896,6 +3289,20 @@ index 00000000..45fda81e
 +
 +TIMER_CALLBACK_MEMBER(pb_pmu_device::adb_poll_tick)
 +{
++	// diagnostic: an event that was signalled but not fetched for 1 s means the host lost the
++	// interrupt; with PB_PMU_ONE_EDGE the PMU stays silent from now on (keyboard dead)
++	if (m_signalled && m_pending && machine().time() - m_signal_time > attotime::from_seconds(1))
++	{
++		osd_printf_info("PMU: event %02x signalled %.1f s ago, not fetched (interrupt lost) [%u]\n", m_pending,
++				(machine().time() - m_signal_time).as_double(), ++m_stuck_count);
++		m_signal_time = machine().time();
++	}
++	if (m_held && machine().time() - m_held_time > m_hold_max)
++		release_held("without acknowledge (fallback)");
++	// with the fixture configured, sample the keyboard even while an event waits, so that keys typed
++	// meanwhile are queued instead of missed (HLE samples key states only here)
++	if (m_hold_from != attotime::never && m_autopoll && (m_pending || m_state != ST_CMD))
++		adb_scan();
 +	if (!m_autopoll || m_pending || m_state != ST_CMD)
 +		return;
 +	for (uint8_t addr : { m_kbd_addr, m_mouse_addr })
@@ -2915,12 +3322,12 @@ index 00000000..45fda81e
 +}
 diff --git a/src/mame/apple/pb_pmu.h b/src/mame/apple/pb_pmu.h
 new file mode 100644
-index 00000000..ceaecc02
+index 00000000..53df734f
 --- /dev/null
 +++ b/src/mame/apple/pb_pmu.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,118 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +#ifndef MAME_APPLE_PB_PMU_H
 +#define MAME_APPLE_PB_PMU_H
 +
@@ -2941,12 +3348,22 @@ index 00000000..ceaecc02
 +	auto ack() { return m_ack_cb.bind(); }        // PB3 (0 = acknowledgment)
 +	auto acr() { return m_acr_cb.bind(); }        // Read VIA ACR (direction)
 +	auto clr_cb1() { return m_clr_cb1_cb.bind(); } // Clear CB1 flag after transfer
++	auto restart() { return m_restart_cb.bind(); } // PMU command 0xd0, called before the soft reset
 +
 +	void req_w(int state);   // PB4 from host
 +	void data_w(int state);  // CB2 from VIA (shift out)
 +	// Module identifier in expansion bay (PMU command 0x4d): 3 = ATA device (HDD/CD),
 +	// 7 = empty (ROM MediaBayGetType 0x400c2c40 for form factor 310/311)
 +	void set_bay_id(uint8_t id) { m_bay_id = id; }
++
++	// Test fixture PB_IRQ_SCENARIO=pmu-before-ack (set up by the board): from emulated time `from`
++	// on, a new event is not signalled at once but held until the board calls release_held()
++	// (just before an ICR acknowledge). count < 0 = unlimited. A held event is released normally
++	// after PB_IRQ_SCENARIO_HOLD_MS (default 50 ms) if no acknowledge comes, so that nothing is lost by the fixture itself.
++	void hold_events(attotime from, int count, attotime max_hold) { m_hold_from = from; m_hold_count = count; m_hold_max = max_hold; }
++	bool event_held() const { return m_held; }
++	uint8_t pending_events() const { return m_pending; }
++	void release_held(const char *why);
 +
 +protected:
 +	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
@@ -2972,6 +3389,7 @@ index 00000000..ceaecc02
 +	devcb_write_line m_cb1_cb, m_cb2_cb, m_ack_cb;
 +	devcb_read8 m_acr_cb;
 +	devcb_write_line m_clr_cb1_cb;
++	devcb_write_line m_restart_cb;
 +
 +	emu_timer *m_xfer_timer, *m_ackoff_timer, *m_event_timer, *m_adb_timer;
 +	required_device<macadb_device> m_adbports;   // only as source of keyboard/mouse ports
@@ -2997,7 +3415,27 @@ index 00000000..ceaecc02
 +
 +	uint8_t m_imask;
 +	uint8_t m_pending;
++	// PB_PMU_ONE_EDGE=1 (PB_REAL=1): like the real PMU, one CB1 edge per event; the next only after
++	// the host fetched it with 0x78 (a lost edge leaves the keyboard dead, real HW k49)
++	bool m_one_edge = false;
++	bool m_signalled = false;
++	attotime m_signal_time;
++	unsigned m_stuck_count = 0;   // events not fetched within 1 s (printed)
 +	std::vector<uint8_t> m_event_data;
++	void signal_event();
++	// PB_IRQ_SCENARIO fixture state (see hold_events)
++	attotime m_hold_from = attotime::never;
++	int m_hold_count = 0;
++	bool m_held = false;
++	attotime m_held_time;
++	attotime m_hold_max = attotime::from_msec(50);
++	bool m_fixture_event = false;     // the signalled event was released by the fixture
++	unsigned m_fixture_n = 0;
++	// PB_PMU_POWER=observed (PB_REAL=1): commands 0x18/0x19 answer the payload bytes read on the
++	// real PB1400 with NetBSD (0x04 / 0x07, serial power test 2026-12-19); 0x10/0x11 are
++	// accepted without changing them (no evidence for any effect).
++	bool m_power_observed = false;
++	uint8_t m_power_last[2] = { 0, 0 };
 +	int32_t m_rtc_offset;          // seconds relative to host clock
 +	uint8_t m_pram[256];
 +	uint8_t m_bay_id = 7;
@@ -3008,12 +3446,12 @@ index 00000000..ceaecc02
 +#endif
 diff --git a/src/mame/apple/pb_trex.cpp b/src/mame/apple/pb_trex.cpp
 new file mode 100644
-index 00000000..ba2c1e3c
+index 00000000..b3263c17
 --- /dev/null
 +++ b/src/mame/apple/pb_trex.cpp
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,380 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +/***************************************************************************
 +
 +    Apple TREX, PCMCIA controller (PowerBook 190/5300/1400)
@@ -3094,6 +3532,100 @@ index 00000000..ba2c1e3c
 +	save_item(NAME(m_ireq));
 +	save_item(NAME(m_irq_state));
 +	save_item(NAME(m_armed));
++	save_item(NAME(m_power_on));
++
++	unsigned ms = 0;
++	if (const char *r = getenv("PB_REAL"); r && !strcmp(r, "1"))
++		ms = 300;
++	if (const char *d = getenv("PB_CIS_DELAY_MS"))
++		ms = strtoul(d, nullptr, 0);
++	m_cis_delay = attotime::from_msec(ms);
++
++	auto env_is = [] (const char *name, const char *value) {
++		const char *v = getenv(name);
++		return v && !strcmp(v, value);
++	};
++	const bool real = env_is("PB_REAL", "1");
++	m_reg_strict = real ? !env_is("PB_TREX_REG_STRICT", "0") : env_is("PB_TREX_REG_STRICT", "1");
++	m_irq_latched = real ? !env_is("PB_TREX_IRQ", "level") : env_is("PB_TREX_IRQ", "latched");
++	m_ack_both = env_is("PB_TREX_ACK", "reg9-and-reg7");
++	m_resample = env_is("PB_TREX_RESAMPLE", "1");
++	m_vcc_model = real ? !env_is("PB_PCCARD_VCC", "0") : env_is("PB_PCCARD_VCC", "1");
++	m_eject_on_restart = env_is("PB_CF_EJECT_ON_REBOOT", "1");
++	// PB_TREX_CFG0_CLEAR=0 switches the (real, always on) clearing of CFG bit 0 at power-on off. Only to
++	// isolate older faults in kernels before k25 (no CFG shadow, they fail on this first).
++	m_cfg0_clear = !env_is("PB_TREX_CFG0_CLEAR", "0");
++	if (ms || m_reg_strict || m_irq_latched || m_vcc_model || m_eject_on_restart)
++		osd_printf_info("pb_trex: CIS delay %u ms, REG# %s, card IRQ %s%s, card power %s%s\n", ms,
++				m_reg_strict ? "strict" : "memory only", m_irq_latched ? "latched" : "level",
++				m_irq_latched ? (m_ack_both ? (m_resample ? " (ack +9 and +7, resample)" : " (ack +9 and +7)") : (m_resample ? " (ack +9, resample)" : " (ack +9)")) : "",
++				m_vcc_model ? "to card" : "window only", m_eject_on_restart ? ", CF ejected on restart" : "");
++	for (int s = 0; s < 2; s++)
++		m_card_latch[s] = m_ack9[s] = m_ack7[s] = 0;
++	save_item(NAME(m_card_latch));
++	save_item(NAME(m_ack9));
++	save_item(NAME(m_ack7));
++	save_item(NAME(m_ejected));
++	machine().add_notifier(MACHINE_NOTIFY_EXIT, machine_notify_delegate(&pb_trex_device::print_stats, this));
++}
++
++void pb_trex_device::print_stats()
++{
++	if (m_reg_strict || m_irq_latched)
++		osd_printf_info("pb_trex: %u I/O cycles with REG# dropped, card IRQ latched %u times, acknowledged %u times\n",
++				m_bad_io, m_latch_sets, m_latch_acks);
++}
++
++void pb_trex_device::device_reset_after_children()
++{
++	// the card devices are reset after us: tell them the (switched off) socket power now
++	if (m_vcc_model)
++		for (int s = 0; s < 2; s++)
++			if (device_pccard_interface *c = m_slot[s]->get_card_device())
++				c->vcc_w(0);
++}
++
++void pb_trex_device::restart_w(int state)
++{
++	if (!m_eject_on_restart)
++		return;
++	for (int s = 0; s < 2; s++)
++		if (dynamic_cast<pb_cfcard_device *>(m_slot[s]->get_card_device()) && card_present(s))
++		{
++			osd_printf_info("pb_trex: restart ejects the CF card in socket %d\n", s);
++			m_ejected[s] = 1;
++		}
++}
++
++void pb_trex_device::ireq_changed(int s, int state)
++{
++	state = state ? 1 : 0;
++	if (state && !m_ireq[s] && m_irq_latched && !m_card_latch[s])
++	{
++		m_card_latch[s] = 1;
++		m_latch_sets++;
++	}
++	m_ireq[s] = state;
++	update_irq();
++}
++
++bool pb_trex_device::card_irq(int s) const
++{
++	if (!(m_cfg[s] & 0x04) || !powered(s))
++		return false;
++	return m_irq_latched ? m_card_latch[s] != 0 : m_ireq[s] != 0;
++}
++
++void pb_trex_device::power_edge(int s, bool was)
++{
++	const bool now = powered(s);
++	if (was == now)
++		return;
++	if (!now)
++		m_card_latch[s] = 0;
++	if (m_vcc_model)
++		if (device_pccard_interface *c = m_slot[s]->get_card_device())
++			c->vcc_w(now && card_present(s) ? 1 : 0);
 +}
 +
 +void pb_trex_device::device_reset()
@@ -3104,6 +3636,8 @@ index 00000000..ba2c1e3c
 +		m_power[s] = 0;
 +		m_intstat[s] = card_present(s) ? 0x04 : 0;
 +		m_intdis[s] = 0;
++		m_power_on[s] = attotime::zero;
++		m_card_latch[s] = m_ack9[s] = m_ack7[s] = 0;
 +	}
 +	// The ROM does not touch TREX at startup and has no handler for the socket interrupt:
 +	// a plugged-in card must not trigger it immediately after reset (otherwise Sad Mac 0F/33).
@@ -3131,7 +3665,7 @@ index 00000000..ba2c1e3c
 +	{
 +		if (m_intstat[s] & 0x04)
 +			st = 1;
-+		if ((m_cfg[s] & 0x04) && m_ireq[s] && powered(s))
++		if (card_irq(s))
 +			st = 1;
 +	}
 +	if (st != m_irq_state)
@@ -3151,13 +3685,13 @@ index 00000000..ba2c1e3c
 +	case 0x2: data = m_power[s]; break;
 +	case 0x3:
 +	case 0x5:
-+		data = (m_cd[s][0] ? 0x04 : 0) | (m_cd[s][1] ? 0x08 : 0);
++		data = (m_cd[s][0] || m_ejected[s] ? 0x04 : 0) | (m_cd[s][1] || m_ejected[s] ? 0x08 : 0);
 +		if (card_present(s) && powered(s))
 +			data |= 0x03;
 +		break;
 +	case 0x9:
 +		data = m_intstat[s] & 0x04;
-+		if ((m_cfg[s] & 0x04) && m_ireq[s] && powered(s))
++		if (card_irq(s))
 +			data |= 0x40;
 +		break;
 +	case 0xf: data = m_intdis[s]; break;
@@ -3177,20 +3711,59 @@ index 00000000..ba2c1e3c
 +	m_armed = true;
 +	switch (offset & 0xf)
 +	{
-+	case 0x1: m_cfg[s] = data; break;
++	case 0x1:
++	{
++		const bool was = powered(s);
++		m_cfg[s] = data;
++		power_edge(s, was);   // CFG bit 1 also switches the socket off
++		break;
++	}
 +	case 0x2:
 +		if ((data ^ m_power[s]) & 0x02)
 +			m_intstat[s] |= 0x04;   // Report ready-to-change
 +		// Real hardware (protocol 2026-12-18): Power-on clears CFG bit 0,
 +		// without bit 0, accesses to the card return only 00
 +		if ((data & ~m_power[s]) & 0x02)
-+			m_cfg[s] &= ~0x01;
++		{
++			if (m_cfg0_clear)
++				m_cfg[s] &= ~0x01;
++			m_power_on[s] = machine().time();
++		}
++	{
++		const bool was = powered(s);
 +		m_power[s] = data;
++		power_edge(s, was);
 +		break;
-+	case 0x9: m_intstat[s] &= data; break;   // Write 0 = clear
++	}
++	case 0x7:
++		if (m_irq_latched && data == 0)
++		{
++			m_ack7[s] = 1;
++			card_ack(s);
++		}
++		break;
++	case 0x9:
++		m_intstat[s] &= data;   // Write 0 = clear
++		if (m_irq_latched && !(data & 0x40))
++		{
++			m_ack9[s] = 1;
++			card_ack(s);
++		}
++		break;
 +	case 0xf: m_intdis[s] = data; break;
 +	}
 +	update_irq();
++}
++
++void pb_trex_device::card_ack(int s)
++{
++	if (!m_ack9[s] || (m_ack_both && !m_ack7[s]))
++		return;
++	m_ack9[s] = m_ack7[s] = 0;
++	if (m_card_latch[s])
++		m_latch_acks++;
++	// only a new IREQ edge sets the latch again; PB_TREX_RESAMPLE=1: an IREQ still active is latched again at once
++	m_card_latch[s] = m_resample ? m_ireq[s] : 0;
 +}
 +
 +uint16_t pb_trex_device::win_r(offs_t offset, uint16_t mem_mask)
@@ -3198,16 +3771,36 @@ index 00000000..ba2c1e3c
 +	offs_t const a = offset << 1;
 +	int const s = BIT(a, 27);
 +	offs_t const w = (a & 0x3ffffff) >> 1;
-+	if (!powered(s))
++	if (!powered(s) || m_ejected[s])
 +		return 0xffff;
 +	if (!(m_cfg[s] & 0x01))
 +		return 0x0000;
 +	uint16_t const m = swapendian_int16(mem_mask);
 +	uint16_t d;
 +	if (BIT(a, 26))
++	{
++		if (m_reg_strict && (m_cfg[s] & 0x20))
++		{
++			if (!machine().side_effects_disabled())
++			{
++				if (!m_bad_io++)
++					osd_printf_info("pb_trex: socket %d I/O read %07x with REG# (CFG bit 5) asserted: no answer\n", s, a & 0x3ffffff);
++			}
++			return 0xffff;
++		}
 +		d = m_slot[s]->read_io(w, m);
++	}
 +	else if (m_cfg[s] & 0x20)
++	{
++		if (machine().time() < m_power_on[s] + m_cis_delay)
++		{
++			if (!machine().side_effects_disabled())
++				LOG("slot %d: attribute read %.0f ms after power-on: not ready (0xff)\n", s,
++						(machine().time() - m_power_on[s]).as_double() * 1000);
++			return 0xffff;
++		}
 +		d = m_slot[s]->read_reg(w, m);
++	}
 +	else
 +		d = m_slot[s]->read_memory(w, m);
 +	return swapendian_int16(d);
@@ -3218,12 +3811,20 @@ index 00000000..ba2c1e3c
 +	offs_t const a = offset << 1;
 +	int const s = BIT(a, 27);
 +	offs_t const w = (a & 0x3ffffff) >> 1;
-+	if (!powered(s) || !(m_cfg[s] & 0x01))
++	if (!powered(s) || !(m_cfg[s] & 0x01) || m_ejected[s])
 +		return;
 +	uint16_t const m = swapendian_int16(mem_mask);
 +	uint16_t const d = swapendian_int16(data);
 +	if (BIT(a, 26))
++	{
++		if (m_reg_strict && (m_cfg[s] & 0x20))
++		{
++			if (!m_bad_io++)
++				osd_printf_info("pb_trex: socket %d I/O write %07x with REG# (CFG bit 5) asserted: dropped\n", s, a & 0x3ffffff);
++			return;
++		}
 +		m_slot[s]->write_io(w, d, m);
++	}
 +	else if (m_cfg[s] & 0x20)
 +		m_slot[s]->write_reg(w, d, m);
 +	else
@@ -3231,12 +3832,12 @@ index 00000000..ba2c1e3c
 +}
 diff --git a/src/mame/apple/pb_trex.h b/src/mame/apple/pb_trex.h
 new file mode 100644
-index 00000000..011319d0
+index 00000000..3a45e169
 --- /dev/null
 +++ b/src/mame/apple/pb_trex.h
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,93 @@
 +// license:BSD-3-Clause
-+// copyright-holders:pb1400-Projekt
++// copyright-holders:pb1400 project
 +#ifndef MAME_APPLE_PB_TREX_H
 +#define MAME_APPLE_PB_TREX_H
 +
@@ -3256,19 +3857,28 @@ index 00000000..011319d0
 +	void reg_w(offs_t offset, uint8_t data);
 +	uint16_t win_r(offs_t offset, uint16_t mem_mask);   // 0x80000000-0x8fffffff
 +	void win_w(offs_t offset, uint16_t data, uint16_t mem_mask);
++	// PB_CF_EJECT_ON_REBOOT=1: called on PMU restart; ejects sockets holding an ATA (CF) card.
++	// The ejection survives the soft reset (the card stays out until the next hard reset).
++	void restart_w(int state);
 +
 +protected:
 +	virtual void device_add_mconfig(machine_config &config) override ATTR_COLD;
 +	virtual void device_start() override ATTR_COLD;
 +	virtual void device_reset() override ATTR_COLD;
++	virtual void device_reset_after_children() override ATTR_COLD;
 +
 +private:
 +	template <int N> void cd1_w(int state) { cd_w(N, 0, state); }
 +	template <int N> void cd2_w(int state) { cd_w(N, 1, state); }
-+	template <int N> void ireq_w(int state) { m_ireq[N] = state; update_irq(); }
++	template <int N> void ireq_w(int state) { ireq_changed(N, state); }
++	void ireq_changed(int s, int state);
++	void power_edge(int s, bool was);
++	bool card_irq(int s) const;
 +	void cd_w(int slot, int line, int state);
 +	void update_irq();
-+	bool card_present(int s) const { return !m_cd[s][0] && !m_cd[s][1]; }
++	void card_ack(int s);
++	void print_stats();
++	bool card_present(int s) const { return !m_ejected[s] && !m_cd[s][0] && !m_cd[s][1]; }
 +	bool powered(int s) const { return (m_power[s] & 0x02) && !(m_cfg[s] & 0x02); }
 +
 +	required_device_array<pccard_slot_device, 2> m_slot;
@@ -3282,6 +3892,38 @@ index 00000000..011319d0
 +	uint8_t m_ireq[2];
 +	int m_irq_state;
 +	bool m_armed;   // only report interrupts after the first register access by a driver
++	// Real hardware: right after socket power-on the card's CIS is not valid yet (3C574-TX ~300 ms;
++	// kernel k44 read a bogus CIS). PB_CIS_DELAY_MS=<ms> (PB_REAL=1: 300) returns 0xff from attribute
++	// memory until then.
++	attotime m_power_on[2];
++	attotime m_cis_delay;
++
++	// PB_TREX_REG_STRICT=1 (PB_REAL=1): REG# (CFG bit 5) is also driven during I/O cycles. An I/O
++	// cycle with REG# asserted is not answered (reads 0xffff, writes are dropped). Real HW: with
++	// bit 5 left set the CF function was found but no ATA drive (k19, fixed in k20). 0xffff is a
++	// chosen no-answer value, the real bus value is not known.
++	bool m_reg_strict = false;
++	unsigned m_bad_io = 0;
++	// PB_TREX_IRQ=latched (PB_REAL=1): the card interrupt (INTSTAT bit 6 and the IRQ output) is a
++	// latch set by a rising IREQ edge and cleared by the acknowledge sequence, not IREQ itself.
++	// PB_TREX_ACK=reg9 (default): writing +9 with bit 6 clear acknowledges; reg9-and-reg7: writes of
++	// 0 to +9 and to +7 are both needed (Linux template order). After the acknowledge only a new
++	// rising IREQ edge sets the latch (PB_TREX_RESAMPLE=1: an IREQ still active at the acknowledge
++	// sets it again at once - this variant made the current kernel lose its interrupts and live on
++	// polling, contrary to the real machine, so it is not the default). Real HW: without the
++	// per-interrupt +9/+7 writes network replies were lost after 3 interrupts (k28, fixed in k29).
++	bool m_irq_latched = false;
++	bool m_ack_both = false;
++	bool m_resample = false;
++	uint8_t m_card_latch[2];
++	uint8_t m_ack9[2], m_ack7[2];
++	unsigned m_latch_sets = 0, m_latch_acks = 0;
++	// PB_PCCARD_VCC=1 (PB_REAL=1): socket power reaches the card (device vcc_w): off resets it,
++	// on starts its power-up time (PB_CF_POWERUP_MS, PB_CF_SHORT_CYCLE_FAIL in pb_cfcard.cpp).
++	bool m_vcc_model = false;
++	bool m_eject_on_restart = false;
++	bool m_cfg0_clear = true;
++	uint8_t m_ejected[2] = { 0, 0 };
 +};
 +
 +DECLARE_DEVICE_TYPE(PB_TREX, pb_trex_device)

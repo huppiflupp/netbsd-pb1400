@@ -91,3 +91,7 @@ options 	PAX_ASLR=0
 # Diagnostics from debugging (storm alarm in interrupt path, CIS output of the cards): enable for debugging
 options 	PB1400_INTR_DIAG	# like k41
 options 	PB1400_TREX_DIAG	# like k41
+
+# 128 KB board L2 is direct-mapped: colour pages for it (measured 19.12.2026:
+# 96-128 KB working sets 466-558 ns -> 400-410 ns per miss)
+options 	PB1400_L2_COLORS=32

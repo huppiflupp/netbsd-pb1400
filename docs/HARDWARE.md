@@ -19,7 +19,7 @@ References (not included here; get them from the original sources):
 
 | Part | Chip |
 |---|---|
-| CPU | PowerPC 603e (PVR rev 4.0 on the test machine), 117/133 MHz, 33.33 MHz bus, 16+16 KB L1, no L2 |
+| CPU | PowerPC 603e (PVR rev 4.0 on the test machine), 117/133 MHz, 33.33 MHz bus, 16+16 KB L1, 128 KB board L2 (direct-mapped) |
 | Memory | 8 MB on board + one expansion card, max 64 MB; PBX memory controller (2 MB page table) |
 | ROM | 4 MB at 0x3000_0000 (long-word accesses only) |
 | Buses | 33 MHz processor bus; 68030-style I/O bus at 25 MHz behind the PBX bridge |

@@ -296,10 +296,10 @@ index 000000000..c18e254f1
 +SYSTEM_FIRST_SFILE=	${THISPPC}/${BOARDTYPE}/locore.S
 diff --git a/sys/arch/evbppc/conf/PB1400 b/sys/arch/evbppc/conf/PB1400
 new file mode 100644
-index 000000000..3fcf81d06
+index 000000000..f50428f78
 --- /dev/null
 +++ b/sys/arch/evbppc/conf/PB1400
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,97 @@
 +#	$NetBSD$
 +#
 +#	PB1400 -- Apple PowerBook 1400 (603e, without Open Firmware), boot via BootX
@@ -393,6 +393,10 @@ index 000000000..3fcf81d06
 +# Diagnostics from debugging (storm alarm in interrupt path, CIS output of the cards): enable for debugging
 +options 	PB1400_INTR_DIAG	# like k41
 +options 	PB1400_TREX_DIAG	# like k41
++
++# 128 KB board L2 is direct-mapped: colour pages for it (measured 19.12.2026:
++# 96-128 KB working sets 466-558 ns -> 400-410 ns per miss)
++options 	PB1400_L2_COLORS=32
 diff --git a/sys/arch/evbppc/conf/PB1400.devices b/sys/arch/evbppc/conf/PB1400.devices
 new file mode 100644
 index 000000000..caacce5ef
@@ -471,6 +475,102 @@ index 000000000..e4d78c36b
 +options 	DDB_HISTORY_SIZE=100
 +options 	NCR5380_DEBUG
 +makeoptions	DEBUG="-g"
+diff --git a/sys/arch/evbppc/conf/PB1400_L2COLOR b/sys/arch/evbppc/conf/PB1400_L2COLOR
+new file mode 100644
+index 000000000..594bbc710
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_L2COLOR
+@@ -0,0 +1,11 @@
++#	$NetBSD$
++#
++# Hardware test kernel: PB1400 plus page colouring for the 128 KB
++# direct-mapped board L2 (32 colours instead of 1).
++
++include 	"arch/evbppc/conf/PB1400"
++
++no ident
++ident 		"PB1400_L2COLOR"
++
++#options 	PB1400_L2_COLORS=32	# now in PB1400
+diff --git a/sys/arch/evbppc/conf/PB1400_PTEG16K b/sys/arch/evbppc/conf/PB1400_PTEG16K
+new file mode 100644
+index 000000000..2845b5512
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_PTEG16K
+@@ -0,0 +1,14 @@
++#	$NetBSD$
++#
++# Measurement kernel: like PB1400_TLBSTAT, but with a 1 MB hash table
++# (16384 PTEGs) instead of the automatic size (8192 PTEGs = 512 KB at 48 MB).
++# Costs 512 KB HTAB + 64 KB PVO heads more; compare machdep.tlbstat (slow/not
++# found) and vmstat -e (pmap ptes primary/secondary/spilled/evicted).
++# PTEGCOUNT must be a power of two >= 1024 (HTAB at least 64 KB).
++
++include 	"arch/evbppc/conf/PB1400_TLBSTAT"
++
++no ident
++ident 		"PB1400_PTEG16K"
++
++options 	PTEGCOUNT=16384
+diff --git a/sys/arch/evbppc/conf/PB1400_PTEG4K b/sys/arch/evbppc/conf/PB1400_PTEG4K
+new file mode 100644
+index 000000000..32bcfb3cc
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_PTEG4K
+@@ -0,0 +1,14 @@
++#	$NetBSD$
++#
++# Measurement kernel: like PB1400_TLBSTAT, but with a 256 KB hash table
++# (4096 PTEGs) instead of the automatic size (8192 PTEGs = 512 KB at 48 MB).
++# Saves 256 KB HTAB + 32 KB PVO heads; compare machdep.tlbstat (slow/not
++# found) and vmstat -e (pmap ptes primary/secondary/spilled/evicted).
++# PTEGCOUNT must be a power of two >= 1024 (HTAB at least 64 KB).
++
++include 	"arch/evbppc/conf/PB1400_TLBSTAT"
++
++no ident
++ident 		"PB1400_PTEG4K"
++
++options 	PTEGCOUNT=4096
+diff --git a/sys/arch/evbppc/conf/PB1400_TLBSTAT b/sys/arch/evbppc/conf/PB1400_TLBSTAT
+new file mode 100644
+index 000000000..f37f185be
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_TLBSTAT
+@@ -0,0 +1,13 @@
++#	$NetBSD$
++#
++# PB1400 measurement kernel: counts 603 TLB misses (sysctl machdep.tlbstat,
++# machdep.tlbstat_reset, machdep.bats) and pmap PTEG statistics
++# (vmstat -e, "pmap" group).  Not for everyday use: every TLB miss takes
++# two extra branches.  Build: PB_SRC=... netbsd/kernel-bauen.sh PB1400_TLBSTAT
++
++include 	"arch/evbppc/conf/PB1400"
++
++ident 		"PB1400_TLBSTAT"
++
++options 	PB1400_TLBSTAT
++options 	PMAPCOUNTERS
+diff --git a/sys/arch/evbppc/conf/PB1400_VRAM_NOGUARD b/sys/arch/evbppc/conf/PB1400_VRAM_NOGUARD
+new file mode 100644
+index 000000000..82561ba6c
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_VRAM_NOGUARD
+@@ -0,0 +1,14 @@
++#	$NetBSD$
++#
++# Hardware test kernel: PB1400_TLBSTAT, but VRAM (0x60000000) mapped
++# cache-inhibited and NOT guarded (WIMG I only) from boot on, in the
++# kernel DBAT and in X11's mmap of the framebuffer.  Device registers
++# (0x50000000) stay I+G.  Same as "sysctl -w machdep.vram_guarded=0"
++# before X starts.
++
++include 	"arch/evbppc/conf/PB1400_TLBSTAT"
++
++no ident
++ident 		"PB1400_VRAM_NOGUARD"
++
++options 	PB1400_VRAM_NOGUARD
 diff --git a/sys/arch/evbppc/conf/files.pb1400 b/sys/arch/evbppc/conf/files.pb1400
 new file mode 100644
 index 000000000..11848cea3
@@ -871,10 +971,10 @@ index 000000000..f21cc3b8b
 +}
 diff --git a/sys/arch/evbppc/pb1400/cpu.c b/sys/arch/evbppc/pb1400/cpu.c
 new file mode 100644
-index 000000000..2dc75856f
+index 000000000..43c038b7a
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/cpu.c
-@@ -0,0 +1,155 @@
+@@ -0,0 +1,169 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -909,6 +1009,8 @@ index 000000000..2dc75856f
 +#include <sys/systm.h>
 +#include <sys/device.h>
 +#include <sys/cpu.h>
++
++#include <uvm/uvm.h>
 +
 +#include <powerpc/spr.h>
 +#include <powerpc/oea/spr.h>
@@ -976,6 +1078,18 @@ index 000000000..2dc75856f
 +		extern uint32_t memset_dcbz_end;
 +		memset_dcbz_end = (uint32_t)ctob(physmem);
 +	}
++#ifdef PB1400_L2_COLORS
++	/*
++	 * The 1400's 128 KB board-level L2 is physically indexed and (as
++	 * measured) behaves direct-mapped.  cpu_attach_common() colours pages
++	 * for the L1 only (16 KB / 4 ways = one page, i.e. a single colour), so
++	 * virtually contiguous pages land on random L2 sets and evict each
++	 * other well below 128 KB.  Colour for the L2: 128 KB / 4 KB = 32.
++	 */
++	uvm_page_recolor(PB1400_L2_COLORS);
++	aprint_normal_dev(self, "page colouring for L2: %d colours\n",
++	    PB1400_L2_COLORS);
++#endif
 +	ci->ci_data.cpu_cc_freq = cpu_timebase;
 +	pb1400_cpu_clock();
 +	if (pb1400_cpu_hz != 0)
@@ -1032,10 +1146,10 @@ index 000000000..2dc75856f
 +}
 diff --git a/sys/arch/evbppc/pb1400/dev/ecscfb.c b/sys/arch/evbppc/pb1400/dev/ecscfb.c
 new file mode 100644
-index 000000000..45dae04cc
+index 000000000..253f9dd33
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/dev/ecscfb.c
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,263 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -1288,10 +1402,16 @@ index 000000000..45dae04cc
 +{
 +	struct ecscfb_softc *sc = v;
 +
-+	/* Framebuffer from offset 0 (X11 wsfb), uncached like in the kernel */
++	/*
++	 * Framebuffer from offset 0 (X11 wsfb), uncached like in the kernel.
++	 * Guarded (PTE WIMG = I+G) unless machdep.vram_guarded=0 /
++	 * PB1400_VRAM_NOGUARD: then I only (PMAP_MD_PREFETCHABLE).  Applies
++	 * to mappings faulted in after the switch (restart X).
++	 */
 +	if (off < 0 || off >= sc->sc_fbsize)
 +		return -1;
-+	return bus_space_mmap(sc->sc_bst, sc->sc_fbpa, off, prot, 0);
++	return bus_space_mmap(sc->sc_bst, sc->sc_fbpa, off, prot,
++	    pb1400_vram_guarded ? 0 : BUS_SPACE_MAP_PREFETCHABLE);
 +}
 \ No newline at end of file
 diff --git a/sys/arch/evbppc/pb1400/dev/files.dev b/sys/arch/evbppc/pb1400/dev/files.dev
@@ -5501,10 +5621,10 @@ index 000000000..e4fd38b46
 +#include <powerpc/powerpc/pio_subr.S>
 diff --git a/sys/arch/evbppc/pb1400/machdep.c b/sys/arch/evbppc/pb1400/machdep.c
 new file mode 100644
-index 000000000..68c4d3b9c
+index 000000000..fdbdd533d
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/machdep.c
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,699 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -5558,6 +5678,7 @@ index 000000000..68c4d3b9c
 +#include <sys/msgbuf.h>
 +#include <sys/proc.h>
 +#include <sys/reboot.h>
++#include <sys/sysctl.h>
 +#include <sys/systm.h>
 +
 +#include <uvm/uvm_extern.h>
@@ -5762,6 +5883,67 @@ index 000000000..68c4d3b9c
 + * increase. Behind the RAM end the kernel never accesses (UVM knows no
 + * pages there), so the mapping does no harm. Runs in real mode.
 + */
++/*
++ * VRAM (0x60000000, DBAT2 from oea_iobat_add) WIMG: I+G (default) or I only.
++ * Guarded only forbids out-of-order/speculative *loads* (603e UM 3.5.4,
++ * 3.5.5.2); stores are never performed out of order and the 603e does not
++ * combine cache-inhibited accesses, so the effect is at most on VRAM reads.
++ * Device registers (DBAT1, 0x50000000) always stay I+G.
++ * Switch: options PB1400_VRAM_NOGUARD (boot default) or
++ * sysctl machdep.vram_guarded (0/1; X must be restarted for its mapping).
++ */
++#ifdef PB1400_VRAM_NOGUARD
++int pb1400_vram_guarded = 0;
++#else
++int pb1400_vram_guarded = 1;
++#endif
++
++#define	PB_VRAM_BATL(g)	BATL(PB_VRAM_BASE, BAT_I | ((g) ? BAT_G : 0), BAT_PP_RW)
++
++static inline bool
++pb1400_vram_batu_p(register_t batu)
++{
++	return (batu & BAT_Vs) != 0 && BAT_VA_MATCH_P(batu, PB_VRAM_BASE);
++}
++
++/* Returns the WIMG bits of the DBAT that maps the VRAM, -1 if none. */
++static int
++pb1400_vram_wimg(void)
++{
++	if (pb1400_vram_batu_p(mfspr(SPR_DBAT1U)))
++		return (mfspr(SPR_DBAT1L) >> 3) & 0xf;
++	if (pb1400_vram_batu_p(mfspr(SPR_DBAT2U)))
++		return (mfspr(SPR_DBAT2L) >> 3) & 0xf;
++	if (pb1400_vram_batu_p(mfspr(SPR_DBAT3U)))
++		return (mfspr(SPR_DBAT3L) >> 3) & 0xf;
++	return -1;
++}
++
++static void
++pb1400_set_vram_guarded(int guarded)
++{
++	const register_t batl = PB_VRAM_BATL(guarded);
++	const u_int i = BAT_VA2IDX(PB_VRAM_BASE);
++	register_t msr;
++	u_int j;
++
++	msr = mfmsr();
++	mtmsr(msr & ~PSL_EE);
++	for (j = 0; j < BAT_VA2IDX(0x10000000); j++)
++		if (battable[i + j].batu != 0)
++			battable[i + j].batl = batl;
++	__asm volatile ("sync" ::: "memory");	/* pending VRAM stores */
++	if (pb1400_vram_batu_p(mfspr(SPR_DBAT1U)))
++		mtspr(SPR_DBAT1L, batl);
++	else if (pb1400_vram_batu_p(mfspr(SPR_DBAT2U)))
++		mtspr(SPR_DBAT2L, batl);
++	else if (pb1400_vram_batu_p(mfspr(SPR_DBAT3U)))
++		mtspr(SPR_DBAT3L, batl);
++	__asm volatile ("isync" ::: "memory");
++	pb1400_vram_guarded = guarded;
++	mtmsr(msr);
++}
++
 +static void
 +pb1400_ram_bat(void)
 +{
@@ -5863,6 +6045,8 @@ index 000000000..68c4d3b9c
 +	    PB_VRAM_BASE, BAT_BL_256M,
 +	    0);
 +	pb1400_ram_bat();
++	if (!pb1400_vram_guarded)
++		pb1400_set_vram_guarded(0);
 +
 +	oea_init(NULL);
 +	pb1400_progress(4);			/* Bar 5: exception vectors */
@@ -5900,6 +6084,133 @@ index 000000000..68c4d3b9c
 +#endif
 +}
 +
++#ifdef PB1400_TLBSTAT
++
++/*
++ * Measurement kernels only: counters incremented by the 603 TLB miss
++ * handlers (stubs in trap_subr.S, MMU off).  32-bit, wrap around.
++ *   [0..15]  ITLB misses by 256 MB segment of the miss address
++ *   [16..31] DTLB load misses by segment
++ *   [32..47] DTLB store misses by segment
++ *   [48..50] slow path (slot 0 of the primary PTEG did not match): I, DL, DS
++ *   [51..53] PTE not found at all (-> ISI/DSI, spill or page fault)
++ * Fast hits = misses - slow; slow hits = slow - not found.
++ */
++uint32_t pb1400_tlbstat[64] __aligned(32);
++
++static int
++pb1400_sysctl_tlbstat(SYSCTLFN_ARGS)
++{
++	static const char *const kind[3] = { "imiss", "dlmiss", "dsmiss" };
++	struct sysctlnode node = *rnode;
++	char buf[640];
++	size_t o = 0;
++	uint32_t tot;
++	int k, s;
++
++	for (k = 0; k < 3; k++) {
++		for (tot = 0, s = 0; s < 16; s++)
++			tot += pb1400_tlbstat[16 * k + s];
++		o += snprintf(buf + o, sizeof(buf) - o,
++		    "%s %u slow %u notfound %u seg", kind[k], tot,
++		    pb1400_tlbstat[48 + k], pb1400_tlbstat[51 + k]);
++		for (s = 0; s < 16 && o < sizeof(buf); s++)
++			if (pb1400_tlbstat[16 * k + s] != 0)
++				o += snprintf(buf + o, sizeof(buf) - o,
++				    " %x:%u", s, pb1400_tlbstat[16 * k + s]);
++		if (o < sizeof(buf))
++			o += snprintf(buf + o, sizeof(buf) - o, "%s",
++			    k < 2 ? "; " : "");
++	}
++	node.sysctl_data = buf;
++	return sysctl_lookup(SYSCTLFN_CALL(&node));
++}
++
++static int
++pb1400_sysctl_tlbstat_reset(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	int v = 0, error;
++
++	node.sysctl_data = &v;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL)
++		return error;
++	memset(pb1400_tlbstat, 0, sizeof(pb1400_tlbstat));
++	return 0;
++}
++
++/* Current BAT registers (to check which fixed BATs are really loaded). */
++static int
++pb1400_sysctl_bats(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	char buf[320];
++
++	snprintf(buf, sizeof(buf),
++	    "IBAT0 %08x %08x IBAT1 %08x %08x IBAT2 %08x %08x "
++	    "IBAT3 %08x %08x DBAT0 %08x %08x DBAT1 %08x %08x "
++	    "DBAT2 %08x %08x DBAT3 %08x %08x",
++	    (uint32_t)mfspr(SPR_IBAT0U), (uint32_t)mfspr(SPR_IBAT0L),
++	    (uint32_t)mfspr(SPR_IBAT1U), (uint32_t)mfspr(SPR_IBAT1L),
++	    (uint32_t)mfspr(SPR_IBAT2U), (uint32_t)mfspr(SPR_IBAT2L),
++	    (uint32_t)mfspr(SPR_IBAT3U), (uint32_t)mfspr(SPR_IBAT3L),
++	    (uint32_t)mfspr(SPR_DBAT0U), (uint32_t)mfspr(SPR_DBAT0L),
++	    (uint32_t)mfspr(SPR_DBAT1U), (uint32_t)mfspr(SPR_DBAT1L),
++	    (uint32_t)mfspr(SPR_DBAT2U), (uint32_t)mfspr(SPR_DBAT2L),
++	    (uint32_t)mfspr(SPR_DBAT3U), (uint32_t)mfspr(SPR_DBAT3L));
++	node.sysctl_data = buf;
++	return sysctl_lookup(SYSCTLFN_CALL(&node));
++}
++
++SYSCTL_SETUP(sysctl_pb1400_tlbstat, "pb1400 TLB miss statistics")
++{
++	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
++	    CTLTYPE_STRING, "tlbstat",
++	    SYSCTL_DESCR("603 TLB miss counters (PB1400_TLBSTAT)"),
++	    pb1400_sysctl_tlbstat, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++	sysctl_createv(clog, 0, NULL, NULL,
++	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++	    CTLTYPE_INT, "tlbstat_reset",
++	    SYSCTL_DESCR("write to clear machdep.tlbstat"),
++	    pb1400_sysctl_tlbstat_reset, 0, NULL, 0,
++	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
++	    CTLTYPE_STRING, "bats",
++	    SYSCTL_DESCR("current IBAT/DBAT registers (upper lower)"),
++	    pb1400_sysctl_bats, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++}
++#endif /* PB1400_TLBSTAT */
++
++/* machdep.vram_guarded: read = G bit of the live VRAM DBAT, write 0/1. */
++static int
++pb1400_sysctl_vram_guarded(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	int v, w, error;
++
++	w = pb1400_vram_wimg();
++	v = w < 0 ? -1 : (w & 1);
++	node.sysctl_data = &v;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL)
++		return error;
++	if (v != 0 && v != 1)
++		return EINVAL;
++	pb1400_set_vram_guarded(v);
++	return 0;
++}
++
++SYSCTL_SETUP(sysctl_pb1400_vram, "pb1400 VRAM WIMG")
++{
++	sysctl_createv(clog, 0, NULL, NULL,
++	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++	    CTLTYPE_INT, "vram_guarded",
++	    SYSCTL_DESCR("VRAM BAT/PTE guarded bit (1 = I+G, 0 = I only)"),
++	    pb1400_sysctl_vram_guarded, 0, NULL, 0,
++	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++}
++
 +void
 +mem_regions(struct mem_region **mem, struct mem_region **avail)
 +{
@@ -5911,6 +6222,8 @@ index 000000000..68c4d3b9c
 +cpu_startup(void)
 +{
 +	oea_startup("PowerBook 1400");
++	aprint_normal("pmap: %u PTEGs, hash table %u KB\n",
++	    pmap_pteg_cnt, pmap_pteg_cnt * 64 / 1024);
 +
 +	bus_space_mallocok();
 +
@@ -6167,10 +6480,10 @@ index 000000000..0393aeabb
 +#endif /* _EVBPPC_PB1400_MAINBUS_H_ */
 diff --git a/sys/arch/evbppc/pb1400/pb1400var.h b/sys/arch/evbppc/pb1400/pb1400var.h
 new file mode 100644
-index 000000000..68251b05b
+index 000000000..52a25cea9
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/pb1400var.h
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,160 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -6314,6 +6627,7 @@ index 000000000..68251b05b
 +extern char pb1400_cmdline[];
 +extern bool pb1400_fbcons;		/* display is console (without console=serial) */
 +extern uint32_t pb1400_cpu_hz;		/* CPU clock (HID1 PLL or pclk=), 0 = unknown */
++extern int pb1400_vram_guarded;		/* VRAM WIMG: 1 = I+G (default), 0 = I only */
 +int md_procfs_cpuinfo(char *, size_t *);	/* /proc/cpuinfo, cpu.c */
 +extern struct powerpc_bus_space pb1400_mem_tag;
 +extern struct powerpc_bus_space pb1400_le_tag;	/* PC Card window */
@@ -6332,10 +6646,10 @@ index 000000000..68251b05b
 +int	m2_baboon_pending(int);	/* pic_m2.c: Baboon flag for PB_IRQ_BAB(n) is set */
 diff --git a/sys/arch/evbppc/pb1400/pic_m2.c b/sys/arch/evbppc/pb1400/pic_m2.c
 new file mode 100644
-index 000000000..3305f3835
+index 000000000..bbbd9e06b
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/pic_m2.c
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,433 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -6414,9 +6728,9 @@ index 000000000..3305f3835
 +/*
 + * The Whitney cannot lock the levels themselves (SCC = 4, NMI = 7). One
 + * level locked by priority (spl) would otherwise be triggered again after every instruction
-+ * erneut triggered (halt, e.g. during printf at IPL_HIGH).
++ * (hang, e.g. during printf at IPL_HIGH).
 + * - SCC: lock at the source via WR9 MIE. This is safe because zs.c performs its
-+ *   Two-step accesses (pointer, then value) with MSR[EE] locked. This is safe because zs.c performs its
++ *   two-step accesses (pointer, then value) with MSR[EE] disabled.
 + * - Additionally, a software mask so that m2_get_irq() never reports a locked level
 + *   (the MI code calls it again after splx()).
 + */
@@ -6530,7 +6844,7 @@ index 000000000..3305f3835
 +		for (i = 0; i < PB_NIRQ + 2; i++)
 +			if (m2_counts[i] > 100)
 +				printf(" %s%u=%u", i == PB_NIRQ ? "empty" :
-+				    i == PB_NIRQ + 1 ? "nichts" : "irq",
++				    i == PB_NIRQ + 1 ? "none" : "irq",
 +				    i < PB_NIRQ ? i : 0, m2_counts[i]);
 +		printf("\n");
 +	}
@@ -6539,12 +6853,12 @@ index 000000000..3305f3835
 +}
 +#endif /* PB1400_INTR_DIAG */
 +
-+static int m2_get_irq_echt(struct pic_ops *, int);
++static int m2_get_irq_real(struct pic_ops *, int);
 +
 +static int
 +m2_get_irq(struct pic_ops *pic, int mode)
 +{
-+	int irq = m2_get_irq_echt(pic, mode);
++	int irq = m2_get_irq_real(pic, mode);
 +
 +#ifdef PB1400_INTR_DIAG
 +	/* Interrupt storm (debugging): costs one ICR read + mftb per call */
@@ -6555,7 +6869,7 @@ index 000000000..3305f3835
 +}
 +
 +static int
-+m2_get_irq_echt(struct pic_ops *pic, int mode)
++m2_get_irq_real(struct pic_ops *pic, int mode)
 +{
 +	uint8_t icr, pend;
 +	int bit;
@@ -6720,8 +7034,7 @@ index 000000000..3305f3835
 +		m2_retrigger(VIA2(VIA_IER), h2);
 +	splx(s);
 +	if ((h1 | h2) != 0 && m2_rescued++ == 0)
-+		printf("m2: VIA edge lost (VIA1 %02x VIA2 %02x), re-triggered"
-+		    "triggered\n", h1, h2);
++		printf("m2: VIA edge lost (VIA1 %02x VIA2 %02x), re-triggered\n", h1, h2);
 +	callout_schedule(&m2_watchdog_co, hz / 20);
 +}
 +
@@ -6771,7 +7084,7 @@ index 000000000..3305f3835
 +	pic_add(&m2_pic);
 +}
 diff --git a/sys/arch/powerpc/oea/pmap.c b/sys/arch/powerpc/oea/pmap.c
-index 5abcbbf33..fa00ec03e 100644
+index 5abcbbf33..191b11473 100644
 --- a/sys/arch/powerpc/oea/pmap.c
 +++ b/sys/arch/powerpc/oea/pmap.c
 @@ -509,8 +509,21 @@ mfsrin(vaddr_t va)
@@ -6796,6 +7109,15 @@ index 5abcbbf33..fa00ec03e 100644
  
  static inline register_t
  pmap_interrupts_off(void)
+@@ -3322,6 +3335,8 @@ pmap_bootstrap1(paddr_t kernelstart, paddr_t kernelend)
+ 	    i, mp->start, mp->size);
+ 
+ #ifdef	PTEGCOUNT
++	/* SDR1 HTABMASK: a power of two, at least 1024 PTEGs (64 KB) */
++	__CTASSERT(PTEGCOUNT >= 1024 && (PTEGCOUNT & (PTEGCOUNT - 1)) == 0);
+ 	pmap_pteg_cnt = PTEGCOUNT;
+ #else /* PTEGCOUNT */
+ 
 diff --git a/sys/arch/powerpc/pic/intr.c b/sys/arch/powerpc/pic/intr.c
 index 0b8cc2e3c..f29031b7e 100644
 --- a/sys/arch/powerpc/pic/intr.c
@@ -6903,7 +7225,7 @@ index e301a21d6..250f78218 100644
  
  	return 0;
 diff --git a/sys/arch/powerpc/powerpc/trap_subr.S b/sys/arch/powerpc/powerpc/trap_subr.S
-index 9072ad12e..93819ddf0 100644
+index 9072ad12e..9ecff1b04 100644
 --- a/sys/arch/powerpc/powerpc/trap_subr.S
 +++ b/sys/arch/powerpc/powerpc/trap_subr.S
 @@ -68,14 +68,16 @@
@@ -6928,7 +7250,7 @@ index 9072ad12e..93819ddf0 100644
  
  #if defined (PPC_OEA64_BRIDGE)
  #define ENABLE_64BIT_BRIDGE(t0)						\
-@@ -154,6 +156,29 @@
+@@ -154,6 +156,32 @@
   * Kernel SRs are loaded directly from kernel_pmap_.
   * Note: oea_init() relies on the 601 instruction sequence.
   */
@@ -6940,25 +7262,28 @@ index 9072ad12e..93819ddf0 100644
 + * those three SRs are switched; the user's other SRs stay loaded and are
 + * all reloaded from curpm by RESTORE_USER_SRS on the way back.
 + * Saves 13 SR loads per trap/syscall/interrupt from user mode.
++ *
++ * The PB1400 has a 603e, never a 601, so the "restore fixed BATs on
++ * 601" tail of the generic macro is left out here.  oea_init() only
++ * patches that tail away inside trapstart..trapend; the copies in the
++ * extint and decrint vectors stayed live and, on every interrupt taken
++ * from user mode, loaded IBAT0 and IBAT1 from battable[0] and [1].
++ * With one RAM BAT covering both 8 MB slots that made IBAT1 a duplicate
++ * of IBAT0: every kernel instruction fetch hit two valid IBATs, which
++ * the 603e manual (section 5.3, implementation note) calls a programming
++ * error ("multiple BAT hits ... can lead to unpredictable results").
 + */
 +#define RESTORE_KERN_SRS(pmap,sr)					\
 +	lis	pmap,(_C_LABEL(kernel_pmap_)+PM_SR+48)@ha;		\
 +	ldregu	sr,(_C_LABEL(kernel_pmap_)+PM_SR+48)@l(pmap);		\
 +	mtsr	12,sr;							\
 +	ldreg	sr,4(pmap);	mtsr	13,sr;				\
-+	ldreg	sr,8(pmap);	mtsr	14,sr;	isync;			\
-+	/* Restore fixed BATs on 601; reuse temporary registers. */	\
-+	lis	pmap,_C_LABEL(battable)@ha;				\
-+	ldregu	sr,_C_LABEL(battable)@l(pmap);				\
-+	mtibatu 0,sr;							\
-+	ldreg	sr,4(pmap);	mtibatl 0,sr;				\
-+	ldreg	sr,8(pmap);	mtibatu 1,sr;				\
-+	ldreg	sr,12(pmap);	mtibatl 1,sr
++	ldreg	sr,8(pmap);	mtsr	14,sr;	isync
 +#else
  #define RESTORE_KERN_SRS(pmap,sr)					\
  	lis	pmap,_C_LABEL(kernel_pmap_)@ha;				\
  	ldregu	sr,_C_LABEL(kernel_pmap_)+PM_SR@l(pmap);		\
-@@ -165,6 +190,7 @@
+@@ -165,6 +193,7 @@
  	ldreg	sr,4(pmap);	mtibatl 0,sr;				\
  	ldreg	sr,8(pmap);	mtibatu 1,sr;				\
  	ldreg	sr,12(pmap);	mtibatl 1,sr
@@ -6966,75 +7291,258 @@ index 9072ad12e..93819ddf0 100644
  #endif /* (PPC_OEA64) */
  
  /*
-@@ -508,9 +534,12 @@ _C_LABEL(decrsize) = .-_C_LABEL(decrint)
+@@ -503,14 +532,44 @@ _C_LABEL(decrsize) = .-_C_LABEL(decrint)
+  * Now the tlb software load for 603 processors:
+  * (Code essentially from the 603e User Manual, Chapter 5, but
+  * corrected a lot.)
++ *
++ * pb1400: fast path.  pmap inserts into the first free slot starting
++ * at slot 0 of the primary PTEG, so most misses hit slot 0 of HASH1.
++ * That slot is compared before anything else; on a hit CTR is never
++ * touched (no mfctr/mtctr, no search loop).  Only the slow path saves
++ * CTR in r0 and restores it before joining the common code at 0: or
++ * before reporting "not found", so every exit leaves CTR as it was.
++ * R/C-bit updates, CR0 restore and the ISI/DSI fall-through are
++ * unchanged.  Each handler must fit in its 256-byte vector (checked
++ * below).
++ *
++ * PB1400_TLBSTAT (measurement kernels only) adds one "ba" per counting
++ * point that jumps to a stub after the handlers and back; the stubs
++ * use only the free shadow registers and never touch CR, XER, LR or
++ * CTR.  Counters: pb1400_tlbstat[] in machdep.c, sysctl machdep.tlbstat.
+  */
++#ifdef PB1400_TLBSTAT
++#define	TLBSTAT_HOOK(stub, ret)	ba stub; ret:
++#else
++#define	TLBSTAT_HOOK(stub, ret)
++#endif
++#define	TLBVEC_CHECK(start)						\
++	.if (. - start) > 256;						\
++	.error "603 TLB miss handler does not fit its vector";		\
++	.endif
++
+ /* LINTSTUB: Var: int tlbimiss[1], tlbimsize[1]; */
  	.globl	_C_LABEL(tlbimiss),_C_LABEL(tlbimsize)
  _C_LABEL(tlbimiss):
++	TLBSTAT_HOOK(.Ltlbstat_i_entry, .Ltlbstat_i_entry_ret)
  	mfspr	%r2,SPR_HASH1		/* get first pointer */
 -	li	%r1,8
- 	mfctr	%r0			/* save counter */
+-	mfctr	%r0			/* save counter */
  	mfspr	%r3,SPR_ICMP		/* get first compare value */
 +	ldreg	%r1,0(%r2)		/* pb1400: fast check of slot 0 */
 +	cmplw	%r1,%r3			/* (inserts start at slot 0) */
-+	beq+	0f
++	beq+	0f			/* hit: CTR untouched */
++	TLBSTAT_HOOK(.Ltlbstat_i_slow, .Ltlbstat_i_slow_ret)
++	mfctr	%r0			/* save counter (slow path only) */
 +	li	%r1,8
  	addi	%r2,%r2,-8		/* predec pointer */
  1:
  	mtctr	%r1			/* load counter */
-@@ -519,7 +548,7 @@ _C_LABEL(tlbimiss):
+@@ -519,15 +578,15 @@ _C_LABEL(tlbimiss):
  	cmplw	%r1,%r3			/* see if found pte */
  	bdneq	2b			/* loop if not eq */
  	bne	3f			/* not found */
 -	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
++	mtctr	%r0			/* restore counter */
 +0:	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
  	andi.	%r3,%r1,PTE_G		/* check G-bit */
  	bne	4f			/* if guarded, take ISI */
- 	mtctr	%r0			/* restore counter */
-@@ -569,9 +598,12 @@ _C_LABEL(tlbimsize) = .-_C_LABEL(tlbimiss)
+-	mtctr	%r0			/* restore counter */
+ 	mfspr	%r0,SPR_IMISS		/* get the miss address for the tlbli */
+ 	mfsrr1	%r3			/* get the saved cr0 bits */
+ 	mtcrf	0x80,%r3		/* and restore */
+ 	ori	%r1,%r1,PTE_REF		/* set the reference bit */
+-	mtspr	SPR_RPA,1		/* set the pte */
++	mtspr	SPR_RPA,%r1		/* set the pte */
+ 	srwi	%r1,%r1,8		/* get byte 7 of pte */
+ 	tlbli	%r0			/* load the itlb */
+ 	stb	%r1,6(%r2)		/* update page table */
+@@ -541,17 +600,18 @@ _C_LABEL(tlbimiss):
+ 	li	%r1,8
+ 	addi	%r2,%r2,-8		/* predec pointer */
+ 	b	1b
+-4:	/* guarded */
++4:	/* guarded (CTR already restored) */
+ 	mfsrr1	%r3
+ 	andi.	%r2,%r3,0xffff		/* clean upper srr1 */
+ 	oris	%r2,%r2,DSISR_PROTECT@h	/* set srr<4> to flag prot violation */
+ 	b	6f
+-5:	/* not found anywhere */
++5:	/* not found anywhere (slow path: restore CTR) */
++	TLBSTAT_HOOK(.Ltlbstat_i_nf, .Ltlbstat_i_nf_ret)
++	mtctr	%r0			/* restore counter */
+ 	mfsrr1	%r3
+ 	andi.	%r2,%r3,0xffff		/* clean upper srr1 */
+ 	oris	%r2,%r2,DSISR_NOTFOUND@h /* set srr1<1> to flag pte not found */
+ 6:
+-	mtctr	%r0			/* restore counter */
+ 	mtsrr1	%r2
+ 	mfmsr	%r0
+ 	xoris	%r0,%r0,PSL_TGPR@h	/* flip the msr<tgpr> bit */
+@@ -563,15 +623,21 @@ _C_LABEL(tlbimiss):
+ #else
+ 	ba	EXC_ISI
+ #endif
++	TLBVEC_CHECK(_C_LABEL(tlbimiss))
+ _C_LABEL(tlbimsize) = .-_C_LABEL(tlbimiss)
+ 
+ /* LINTSTUB: Var: int tlbdlmiss[1], tlbdlmsize[1]; */
  	.globl	_C_LABEL(tlbdlmiss),_C_LABEL(tlbdlmsize)
  _C_LABEL(tlbdlmiss):
++	TLBSTAT_HOOK(.Ltlbstat_dl_entry, .Ltlbstat_dl_entry_ret)
  	mfspr	%r2,SPR_HASH1		/* get first pointer */
 -	li	%r1,8
- 	mfctr	%r0			/* save counter */
+-	mfctr	%r0			/* save counter */
  	mfspr	%r3,SPR_DCMP		/* get first compare value */
 +	ldreg	%r1,0(%r2)		/* pb1400: fast check of slot 0 */
 +	cmplw	%r1,%r3			/* (inserts start at slot 0) */
-+	beq+	0f
++	beq+	0f			/* hit: CTR untouched */
++	TLBSTAT_HOOK(.Ltlbstat_dl_slow, .Ltlbstat_dl_slow_ret)
++	mfctr	%r0			/* save counter (slow path only) */
 +	li	%r1,8
  	addi	%r2,%r2,-8		/* predec pointer */
  1:
  	mtctr	%r1			/* load counter */
-@@ -580,7 +612,7 @@ _C_LABEL(tlbdlmiss):
+@@ -580,8 +646,8 @@ _C_LABEL(tlbdlmiss):
  	cmplw	%r1,%r3			/* see if found pte */
  	bdneq	2b			/* loop if not eq */
  	bne	3f			/* not found */
 -	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
-+0:	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
  	mtctr	%r0			/* restore counter */
++0:	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
  	mfspr	%r0,SPR_DMISS		/* get the miss address for the tlbld */
  	mfsrr1	%r3			/* get the saved cr0 bits */
-@@ -625,9 +657,12 @@ _C_LABEL(tlbdlmsize) = .-_C_LABEL(tlbdlmiss)
+ 	mtcrf	0x80,%r3		/* and restore */
+@@ -600,7 +666,8 @@ _C_LABEL(tlbdlmiss):
+ 	li	%r1,8
+ 	addi	%r2,%r2,-8		/* predec pointer */
+ 	b	1b
+-5:	/* not found anywhere */
++5:	/* not found anywhere (slow path: restore CTR) */
++	TLBSTAT_HOOK(.Ltlbstat_dl_nf, .Ltlbstat_dl_nf_ret)
+ 	mfsrr1	%r3
+ 	lis	%r1,DSISR_NOTFOUND@h	/* set dsisr<1> to flag pte not found */
+ 	mtctr	%r0			/* restore counter */
+@@ -619,15 +686,21 @@ _C_LABEL(tlbdlmiss):
+ #else
+ 	ba	EXC_DSI
+ #endif
++	TLBVEC_CHECK(_C_LABEL(tlbdlmiss))
+ _C_LABEL(tlbdlmsize) = .-_C_LABEL(tlbdlmiss)
+ 
+ /* LINTSTUB: Var: int tlbdsmiss[1], tlbdsmsize[1]; */
  	.globl	_C_LABEL(tlbdsmiss),_C_LABEL(tlbdsmsize)
  _C_LABEL(tlbdsmiss):
++	TLBSTAT_HOOK(.Ltlbstat_ds_entry, .Ltlbstat_ds_entry_ret)
  	mfspr	%r2,SPR_HASH1		/* get first pointer */
 -	li	%r1,8
- 	mfctr	%r0			/* save counter */
+-	mfctr	%r0			/* save counter */
  	mfspr	%r3,SPR_DCMP		/* get first compare value */
 +	ldreg	%r1,0(%r2)		/* pb1400: fast check of slot 0 */
 +	cmplw	%r1,%r3			/* (inserts start at slot 0) */
-+	beq+	0f
++	beq+	0f			/* hit: CTR untouched */
++	TLBSTAT_HOOK(.Ltlbstat_ds_slow, .Ltlbstat_ds_slow_ret)
++	mfctr	%r0			/* save counter (slow path only) */
 +	li	%r1,8
  	addi	%r2,%r2,-8		/* predec pointer */
  1:
  	mtctr	%r1			/* load counter */
-@@ -636,7 +671,7 @@ _C_LABEL(tlbdsmiss):
+@@ -636,11 +709,11 @@ _C_LABEL(tlbdsmiss):
  	cmplw	%r1,%r3			/* see if found pte */
  	bdneq	2b			/* loop if not eq */
  	bne	3f			/* not found */
 -	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
++	mtctr	%r0			/* restore counter */
 +0:	ldreg	%r1,4(%r2)		/* load tlb entry lower word */
  	andi.	%r3,%r1,PTE_CHG		/* check the C-bit */
  	beq	4f
- 5:
+-5:
+-	mtctr	%r0			/* restore counter */
++5:	/* (CTR already restored) */
+ 	mfspr	%r0,SPR_DMISS		/* get the miss address for the tlbld */
+ 	mfsrr1	%r3			/* get the saved cr0 bits */
+ 	mtcrf	0x80,%r3		/* and restore */
+@@ -679,13 +752,14 @@ _C_LABEL(tlbdsmiss):
+ 	ori	%r1,%r1,(PTE_REF|PTE_CHG)
+ 	sth	%r1,6(%r2)
+ 	b	5b
+-5:	/* not found anywhere */
++5:	/* not found anywhere (slow path: restore CTR) */
++	TLBSTAT_HOOK(.Ltlbstat_ds_nf, .Ltlbstat_ds_nf_ret)
++	mtctr	%r0			/* restore counter */
+ 	mfsrr1	%r3
+ 	lis	%r1,(DSISR_NOTFOUND|DSISR_STORE)@h
+ 					/* set dsisr<1> to flag pte not found */
+ 					/* dsisr<6> to flag store */
+-1:
+-	mtctr	%r0			/* restore counter */
++1:	/* (CTR already restored on every path) */
+ 	andi.	%r2,%r3,0xffff		/* clean upper srr1 */
+ 	mtsrr1	%r2
+ 	mtdsisr	%r1			/* load the dsisr */
+@@ -701,7 +775,62 @@ _C_LABEL(tlbdsmiss):
+ #else
+ 	ba	EXC_DSI
+ #endif
++	TLBVEC_CHECK(_C_LABEL(tlbdsmiss))
+ _C_LABEL(tlbdsmsize) = .-_C_LABEL(tlbdsmiss)
++
++#ifdef PB1400_TLBSTAT
++/*
++ * Counting stubs for the TLB miss handlers (MMU off, shadow GPRs).
++ * Layout of pb1400_tlbstat[] (32-bit words), see machdep.c:
++ *   0..15 ITLB misses by segment, 16..31 DTLB load, 32..47 DTLB store,
++ *   48..50 slow path entered (I, DL, DS), 51..53 not found (I, DL, DS).
++ * No addi with r0 as source (reads as 0); r0+1 is done as not/neg.
++ */
++#define	TLBSTAT_SEG(sprmiss, base, vec, start, ret)			\
++	mfspr	%r0,sprmiss;						\
++	lis	%r1,_C_LABEL(pb1400_tlbstat)@ha;			\
++	addi	%r1,%r1,_C_LABEL(pb1400_tlbstat)@l;			\
++	rlwinm	%r0,%r0,6,26,29;	/* segment * 4 */		\
++	add	%r1,%r1,%r0;						\
++	lwz	%r2,(base)*4(%r1);					\
++	addi	%r2,%r2,1;						\
++	stw	%r2,(base)*4(%r1);					\
++	ba	(vec) + (ret - start)
++/* slow-path counter: only r0/r1 are free here */
++#define	TLBSTAT_SLOW(idx, vec, start, ret)				\
++	lis	%r1,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@ha;		\
++	lwz	%r0,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@l(%r1);		\
++	not	%r0,%r0;						\
++	neg	%r0,%r0;						\
++	stw	%r0,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@l(%r1);		\
++	ba	(vec) + (ret - start)
++/* not-found counter: r0 holds the saved CTR, use r1/r2 */
++#define	TLBSTAT_NF(idx, vec, start, ret)				\
++	lis	%r1,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@ha;		\
++	lwz	%r2,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@l(%r1);		\
++	addi	%r2,%r2,1;						\
++	stw	%r2,(_C_LABEL(pb1400_tlbstat)+(idx)*4)@l(%r1);		\
++	ba	(vec) + (ret - start)
++
++.Ltlbstat_i_entry:
++	TLBSTAT_SEG(SPR_IMISS, 0, EXC_IMISS, _C_LABEL(tlbimiss), .Ltlbstat_i_entry_ret)
++.Ltlbstat_dl_entry:
++	TLBSTAT_SEG(SPR_DMISS, 16, EXC_DLMISS, _C_LABEL(tlbdlmiss), .Ltlbstat_dl_entry_ret)
++.Ltlbstat_ds_entry:
++	TLBSTAT_SEG(SPR_DMISS, 32, EXC_DSMISS, _C_LABEL(tlbdsmiss), .Ltlbstat_ds_entry_ret)
++.Ltlbstat_i_slow:
++	TLBSTAT_SLOW(48, EXC_IMISS, _C_LABEL(tlbimiss), .Ltlbstat_i_slow_ret)
++.Ltlbstat_dl_slow:
++	TLBSTAT_SLOW(49, EXC_DLMISS, _C_LABEL(tlbdlmiss), .Ltlbstat_dl_slow_ret)
++.Ltlbstat_ds_slow:
++	TLBSTAT_SLOW(50, EXC_DSMISS, _C_LABEL(tlbdsmiss), .Ltlbstat_ds_slow_ret)
++.Ltlbstat_i_nf:
++	TLBSTAT_NF(51, EXC_IMISS, _C_LABEL(tlbimiss), .Ltlbstat_i_nf_ret)
++.Ltlbstat_dl_nf:
++	TLBSTAT_NF(52, EXC_DLMISS, _C_LABEL(tlbdlmiss), .Ltlbstat_dl_nf_ret)
++.Ltlbstat_ds_nf:
++	TLBSTAT_NF(53, EXC_DSMISS, _C_LABEL(tlbdsmiss), .Ltlbstat_ds_nf_ret)
++#endif /* PB1400_TLBSTAT */
+ #endif /* !PPC_OEA64 && !PPC_MPC8XX */
+ 
+ #if defined(DDB) || defined(KGDB)
 diff --git a/sys/dev/pcmcia/if_ep_pcmcia.c b/sys/dev/pcmcia/if_ep_pcmcia.c
 index b66b451e6..024d49f10 100644
 --- a/sys/dev/pcmcia/if_ep_pcmcia.c

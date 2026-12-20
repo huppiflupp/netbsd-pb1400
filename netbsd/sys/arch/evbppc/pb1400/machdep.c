@@ -51,6 +51,7 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/msgbuf.h>
 #include <sys/proc.h>
 #include <sys/reboot.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include <uvm/uvm_extern.h>
@@ -255,6 +256,67 @@ pb1400_parse_cmdline(void)
  * increase. Behind the RAM end the kernel never accesses (UVM knows no
  * pages there), so the mapping does no harm. Runs in real mode.
  */
+/*
+ * VRAM (0x60000000, DBAT2 from oea_iobat_add) WIMG: I+G (default) or I only.
+ * Guarded only forbids out-of-order/speculative *loads* (603e UM 3.5.4,
+ * 3.5.5.2); stores are never performed out of order and the 603e does not
+ * combine cache-inhibited accesses, so the effect is at most on VRAM reads.
+ * Device registers (DBAT1, 0x50000000) always stay I+G.
+ * Switch: options PB1400_VRAM_NOGUARD (boot default) or
+ * sysctl machdep.vram_guarded (0/1; X must be restarted for its mapping).
+ */
+#ifdef PB1400_VRAM_NOGUARD
+int pb1400_vram_guarded = 0;
+#else
+int pb1400_vram_guarded = 1;
+#endif
+
+#define	PB_VRAM_BATL(g)	BATL(PB_VRAM_BASE, BAT_I | ((g) ? BAT_G : 0), BAT_PP_RW)
+
+static inline bool
+pb1400_vram_batu_p(register_t batu)
+{
+	return (batu & BAT_Vs) != 0 && BAT_VA_MATCH_P(batu, PB_VRAM_BASE);
+}
+
+/* Returns the WIMG bits of the DBAT that maps the VRAM, -1 if none. */
+static int
+pb1400_vram_wimg(void)
+{
+	if (pb1400_vram_batu_p(mfspr(SPR_DBAT1U)))
+		return (mfspr(SPR_DBAT1L) >> 3) & 0xf;
+	if (pb1400_vram_batu_p(mfspr(SPR_DBAT2U)))
+		return (mfspr(SPR_DBAT2L) >> 3) & 0xf;
+	if (pb1400_vram_batu_p(mfspr(SPR_DBAT3U)))
+		return (mfspr(SPR_DBAT3L) >> 3) & 0xf;
+	return -1;
+}
+
+static void
+pb1400_set_vram_guarded(int guarded)
+{
+	const register_t batl = PB_VRAM_BATL(guarded);
+	const u_int i = BAT_VA2IDX(PB_VRAM_BASE);
+	register_t msr;
+	u_int j;
+
+	msr = mfmsr();
+	mtmsr(msr & ~PSL_EE);
+	for (j = 0; j < BAT_VA2IDX(0x10000000); j++)
+		if (battable[i + j].batu != 0)
+			battable[i + j].batl = batl;
+	__asm volatile ("sync" ::: "memory");	/* pending VRAM stores */
+	if (pb1400_vram_batu_p(mfspr(SPR_DBAT1U)))
+		mtspr(SPR_DBAT1L, batl);
+	else if (pb1400_vram_batu_p(mfspr(SPR_DBAT2U)))
+		mtspr(SPR_DBAT2L, batl);
+	else if (pb1400_vram_batu_p(mfspr(SPR_DBAT3U)))
+		mtspr(SPR_DBAT3L, batl);
+	__asm volatile ("isync" ::: "memory");
+	pb1400_vram_guarded = guarded;
+	mtmsr(msr);
+}
+
 static void
 pb1400_ram_bat(void)
 {
@@ -356,6 +418,8 @@ initppc(u_int startkernel, u_int endkernel, u_int args, void *btinfo)
 	    PB_VRAM_BASE, BAT_BL_256M,
 	    0);
 	pb1400_ram_bat();
+	if (!pb1400_vram_guarded)
+		pb1400_set_vram_guarded(0);
 
 	oea_init(NULL);
 	pb1400_progress(4);			/* Bar 5: exception vectors */
@@ -393,6 +457,133 @@ initppc(u_int startkernel, u_int endkernel, u_int args, void *btinfo)
 #endif
 }
 
+#ifdef PB1400_TLBSTAT
+
+/*
+ * Measurement kernels only: counters incremented by the 603 TLB miss
+ * handlers (stubs in trap_subr.S, MMU off).  32-bit, wrap around.
+ *   [0..15]  ITLB misses by 256 MB segment of the miss address
+ *   [16..31] DTLB load misses by segment
+ *   [32..47] DTLB store misses by segment
+ *   [48..50] slow path (slot 0 of the primary PTEG did not match): I, DL, DS
+ *   [51..53] PTE not found at all (-> ISI/DSI, spill or page fault)
+ * Fast hits = misses - slow; slow hits = slow - not found.
+ */
+uint32_t pb1400_tlbstat[64] __aligned(32);
+
+static int
+pb1400_sysctl_tlbstat(SYSCTLFN_ARGS)
+{
+	static const char *const kind[3] = { "imiss", "dlmiss", "dsmiss" };
+	struct sysctlnode node = *rnode;
+	char buf[640];
+	size_t o = 0;
+	uint32_t tot;
+	int k, s;
+
+	for (k = 0; k < 3; k++) {
+		for (tot = 0, s = 0; s < 16; s++)
+			tot += pb1400_tlbstat[16 * k + s];
+		o += snprintf(buf + o, sizeof(buf) - o,
+		    "%s %u slow %u notfound %u seg", kind[k], tot,
+		    pb1400_tlbstat[48 + k], pb1400_tlbstat[51 + k]);
+		for (s = 0; s < 16 && o < sizeof(buf); s++)
+			if (pb1400_tlbstat[16 * k + s] != 0)
+				o += snprintf(buf + o, sizeof(buf) - o,
+				    " %x:%u", s, pb1400_tlbstat[16 * k + s]);
+		if (o < sizeof(buf))
+			o += snprintf(buf + o, sizeof(buf) - o, "%s",
+			    k < 2 ? "; " : "");
+	}
+	node.sysctl_data = buf;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
+static int
+pb1400_sysctl_tlbstat_reset(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	int v = 0, error;
+
+	node.sysctl_data = &v;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+	memset(pb1400_tlbstat, 0, sizeof(pb1400_tlbstat));
+	return 0;
+}
+
+/* Current BAT registers (to check which fixed BATs are really loaded). */
+static int
+pb1400_sysctl_bats(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	char buf[320];
+
+	snprintf(buf, sizeof(buf),
+	    "IBAT0 %08x %08x IBAT1 %08x %08x IBAT2 %08x %08x "
+	    "IBAT3 %08x %08x DBAT0 %08x %08x DBAT1 %08x %08x "
+	    "DBAT2 %08x %08x DBAT3 %08x %08x",
+	    (uint32_t)mfspr(SPR_IBAT0U), (uint32_t)mfspr(SPR_IBAT0L),
+	    (uint32_t)mfspr(SPR_IBAT1U), (uint32_t)mfspr(SPR_IBAT1L),
+	    (uint32_t)mfspr(SPR_IBAT2U), (uint32_t)mfspr(SPR_IBAT2L),
+	    (uint32_t)mfspr(SPR_IBAT3U), (uint32_t)mfspr(SPR_IBAT3L),
+	    (uint32_t)mfspr(SPR_DBAT0U), (uint32_t)mfspr(SPR_DBAT0L),
+	    (uint32_t)mfspr(SPR_DBAT1U), (uint32_t)mfspr(SPR_DBAT1L),
+	    (uint32_t)mfspr(SPR_DBAT2U), (uint32_t)mfspr(SPR_DBAT2L),
+	    (uint32_t)mfspr(SPR_DBAT3U), (uint32_t)mfspr(SPR_DBAT3L));
+	node.sysctl_data = buf;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
+SYSCTL_SETUP(sysctl_pb1400_tlbstat, "pb1400 TLB miss statistics")
+{
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
+	    CTLTYPE_STRING, "tlbstat",
+	    SYSCTL_DESCR("603 TLB miss counters (PB1400_TLBSTAT)"),
+	    pb1400_sysctl_tlbstat, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
+	sysctl_createv(clog, 0, NULL, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
+	    CTLTYPE_INT, "tlbstat_reset",
+	    SYSCTL_DESCR("write to clear machdep.tlbstat"),
+	    pb1400_sysctl_tlbstat_reset, 0, NULL, 0,
+	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
+	    CTLTYPE_STRING, "bats",
+	    SYSCTL_DESCR("current IBAT/DBAT registers (upper lower)"),
+	    pb1400_sysctl_bats, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
+}
+#endif /* PB1400_TLBSTAT */
+
+/* machdep.vram_guarded: read = G bit of the live VRAM DBAT, write 0/1. */
+static int
+pb1400_sysctl_vram_guarded(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	int v, w, error;
+
+	w = pb1400_vram_wimg();
+	v = w < 0 ? -1 : (w & 1);
+	node.sysctl_data = &v;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+	if (v != 0 && v != 1)
+		return EINVAL;
+	pb1400_set_vram_guarded(v);
+	return 0;
+}
+
+SYSCTL_SETUP(sysctl_pb1400_vram, "pb1400 VRAM WIMG")
+{
+	sysctl_createv(clog, 0, NULL, NULL,
+	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
+	    CTLTYPE_INT, "vram_guarded",
+	    SYSCTL_DESCR("VRAM BAT/PTE guarded bit (1 = I+G, 0 = I only)"),
+	    pb1400_sysctl_vram_guarded, 0, NULL, 0,
+	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
+}
+
 void
 mem_regions(struct mem_region **mem, struct mem_region **avail)
 {
@@ -404,6 +595,8 @@ void
 cpu_startup(void)
 {
 	oea_startup("PowerBook 1400");
+	aprint_normal("pmap: %u PTEGs, hash table %u KB\n",
+	    pmap_pteg_cnt, pmap_pteg_cnt * 64 / 1024);
 
 	bus_space_mallocok();
 

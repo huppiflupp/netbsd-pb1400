@@ -33,6 +33,8 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/device.h>
 #include <sys/cpu.h>
 
+#include <uvm/uvm.h>
+
 #include <powerpc/spr.h>
 #include <powerpc/oea/spr.h>
 
@@ -99,6 +101,18 @@ cpu_attach(device_t parent, device_t self, void *aux)
 		extern uint32_t memset_dcbz_end;
 		memset_dcbz_end = (uint32_t)ctob(physmem);
 	}
+#ifdef PB1400_L2_COLORS
+	/*
+	 * The 1400's 128 KB board-level L2 is physically indexed and (as
+	 * measured) behaves direct-mapped.  cpu_attach_common() colours pages
+	 * for the L1 only (16 KB / 4 ways = one page, i.e. a single colour), so
+	 * virtually contiguous pages land on random L2 sets and evict each
+	 * other well below 128 KB.  Colour for the L2: 128 KB / 4 KB = 32.
+	 */
+	uvm_page_recolor(PB1400_L2_COLORS);
+	aprint_normal_dev(self, "page colouring for L2: %d colours\n",
+	    PB1400_L2_COLORS);
+#endif
 	ci->ci_data.cpu_cc_freq = cpu_timebase;
 	pb1400_cpu_clock();
 	if (pb1400_cpu_hz != 0)

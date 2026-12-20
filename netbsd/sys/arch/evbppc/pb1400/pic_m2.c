@@ -76,9 +76,9 @@ static uint8_t via1_ena, via2_ena;
 /*
  * The Whitney cannot lock the levels themselves (SCC = 4, NMI = 7). One
  * level locked by priority (spl) would otherwise be triggered again after every instruction
- * erneut triggered (halt, e.g. during printf at IPL_HIGH).
+ * (hang, e.g. during printf at IPL_HIGH).
  * - SCC: lock at the source via WR9 MIE. This is safe because zs.c performs its
- *   Two-step accesses (pointer, then value) with MSR[EE] locked. This is safe because zs.c performs its
+ *   two-step accesses (pointer, then value) with MSR[EE] disabled.
  * - Additionally, a software mask so that m2_get_irq() never reports a locked level
  *   (the MI code calls it again after splx()).
  */
@@ -192,7 +192,7 @@ m2_count(int irq, uint8_t icr)
 		for (i = 0; i < PB_NIRQ + 2; i++)
 			if (m2_counts[i] > 100)
 				printf(" %s%u=%u", i == PB_NIRQ ? "empty" :
-				    i == PB_NIRQ + 1 ? "nichts" : "irq",
+				    i == PB_NIRQ + 1 ? "none" : "irq",
 				    i < PB_NIRQ ? i : 0, m2_counts[i]);
 		printf("\n");
 	}
@@ -201,12 +201,12 @@ m2_count(int irq, uint8_t icr)
 }
 #endif /* PB1400_INTR_DIAG */
 
-static int m2_get_irq_echt(struct pic_ops *, int);
+static int m2_get_irq_real(struct pic_ops *, int);
 
 static int
 m2_get_irq(struct pic_ops *pic, int mode)
 {
-	int irq = m2_get_irq_echt(pic, mode);
+	int irq = m2_get_irq_real(pic, mode);
 
 #ifdef PB1400_INTR_DIAG
 	/* Interrupt storm (debugging): costs one ICR read + mftb per call */
@@ -217,7 +217,7 @@ m2_get_irq(struct pic_ops *pic, int mode)
 }
 
 static int
-m2_get_irq_echt(struct pic_ops *pic, int mode)
+m2_get_irq_real(struct pic_ops *pic, int mode)
 {
 	uint8_t icr, pend;
 	int bit;
@@ -382,8 +382,7 @@ m2_watchdog(void *arg)
 		m2_retrigger(VIA2(VIA_IER), h2);
 	splx(s);
 	if ((h1 | h2) != 0 && m2_rescued++ == 0)
-		printf("m2: VIA edge lost (VIA1 %02x VIA2 %02x), re-triggered"
-		    "triggered\n", h1, h2);
+		printf("m2: VIA edge lost (VIA1 %02x VIA2 %02x), re-triggered\n", h1, h2);
 	callout_schedule(&m2_watchdog_co, hz / 20);
 }
 
