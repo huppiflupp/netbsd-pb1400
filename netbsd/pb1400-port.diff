@@ -277,10 +277,10 @@ index 9fc32868e..bcfbd3956 100644
  		cmplwi	r_len, 8
 diff --git a/sys/arch/evbppc/conf/Makefile.pb1400.inc b/sys/arch/evbppc/conf/Makefile.pb1400.inc
 new file mode 100644
-index 000000000..c18e254f1
+index 000000000..6d8e5464e
 --- /dev/null
 +++ b/sys/arch/evbppc/conf/Makefile.pb1400.inc
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,29 @@
 +#	$NetBSD$
 +
 +CFLAGS+=-mcpu=603e
@@ -294,12 +294,28 @@ index 000000000..c18e254f1
 +
 +SYSTEM_FIRST_OBJ=	locore.o
 +SYSTEM_FIRST_SFILE=	${THISPPC}/${BOARDTYPE}/locore.S
++
++# PB1400_MIXOPT=1 (makeoptions, default in PB1400): kernel built with -Os, only
++# the system call and context switch path with -O2.  Measured on the real
++# machine, 3 runs each: pipe ping-pong -O2 61.5-62.8 us, -Os 66.7-71.1 us, mixed
++# 58.8-62.3 us; everything else equal; text 3.05 -> 2.29 MB, +708 KB free RAM.
++# Adding callout/clock/lock/kauth files to the list gained nothing.
++.if defined(PB1400_MIXOPT) && ${PB1400_MIXOPT} != "0"
++COPTS=	-Os
++PB1400_HOT_O2=	trap.c syscall.c kern_synch.c kern_sleepq.c kern_runq.c \
++		sched_4bsd.c kern_condvar.c kern_turnstile.c kern_mutex.c \
++		kern_rwlock.c kern_lwp.c kern_softint.c sys_pipe.c sys_generic.c \
++		kern_descrip.c pmap.c pmap_subr.c intr.c pic_m2.c subr_copy.c
++.for _f in ${PB1400_HOT_O2}
++COPTS.${_f}+=	-O2
++.endfor
++.endif
 diff --git a/sys/arch/evbppc/conf/PB1400 b/sys/arch/evbppc/conf/PB1400
 new file mode 100644
-index 000000000..f50428f78
+index 000000000..0f56c1f71
 --- /dev/null
 +++ b/sys/arch/evbppc/conf/PB1400
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,98 @@
 +#	$NetBSD$
 +#
 +#	PB1400 -- Apple PowerBook 1400 (603e, without Open Firmware), boot via BootX
@@ -326,6 +342,7 @@ index 000000000..f50428f78
 +# -ftrivial-auto-var-init=pattern costs memory instructions in every function).
 +makeoptions	CPUFLAGS="-ftrivial-auto-var-init=uninitialized"
 +makeoptions	COPY_SYMTAB=1		# Symbol table: without it no module loads (kobj: symbol not found)
++makeoptions	PB1400_MIXOPT=1		# -Os, hot path -O2 (file list in Makefile.pb1400.inc)
 +options 	MODULAR_DEFAULT_AUTOLOAD
 +
 +# compat_netbsd50 removed: compat_50..100 load as modules on demand
@@ -492,6 +509,22 @@ index 000000000..594bbc710
 +ident 		"PB1400_L2COLOR"
 +
 +#options 	PB1400_L2_COLORS=32	# now in PB1400
+diff --git a/sys/arch/evbppc/conf/PB1400_O2 b/sys/arch/evbppc/conf/PB1400_O2
+new file mode 100644
+index 000000000..c2ba8b7cf
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_O2
+@@ -0,0 +1,10 @@
++#	$NetBSD$
++#
++#	PB1400_O2 -- PB1400 built entirely with -O2 (the default before
++#	2026-12-20, when PB1400 switched to -Os with an -O2 hot path).
++
++include 	"arch/evbppc/conf/PB1400"
++
++ident 		"PB1400_O2"
++
++makeoptions	PB1400_MIXOPT=0
 diff --git a/sys/arch/evbppc/conf/PB1400_OS b/sys/arch/evbppc/conf/PB1400_OS
 new file mode 100644
 index 000000000..590fdef25

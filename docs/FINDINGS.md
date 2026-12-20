@@ -108,8 +108,13 @@ parallel – no errors, no lost interrupts, no machine checks.
 machine too: shell, awk, gzip, bzip2, sort, sed, openssl within ±4 %; the CPU waits for memory). `-Os` makes binaries 25 %
 smaller but CPU-bound programs slower (awk +35 %). Under `-Os` gcc outlines register restores into
 libgcc's `_restgpr_*_x`, which breaks `ld.elf_so` and rump; build libc and `ld.elf_so` with `-O2`.
-For the kernel, `-Os` shrinks text from 3.04 to 2.26 MB (≈850 KB more free RAM) but makes the context switch
-18 % slower (pipe ping-pong 57 → 68 µs) and syscalls 5 % slower, so the kernel stays at `-O2`.
+For the kernel, `-Os` shrinks text from 3.05 to 2.26 MB but makes the context switch ~10 % slower (pipe
+ping-pong 61.5–62.8 µs → 66.7–71.1 µs, 3 runs each). The kernel is therefore built with `-Os` and only the
+system call / context switch path (~20 files: trap, syscall, scheduler, sleep queues, locks, pipes, pmap,
+interrupts) with `-O2` (`makeoptions PB1400_MIXOPT=1`, list in `Makefile.pb1400.inc`): same speed as `-O2`
+(58.8–62.3 µs), text 2.29 MB, 708 KB more free RAM. `PB1400_O2` builds the old all-`-O2` kernel.
+`config(1)` accepts neither `+=` nor dots in `makeoptions` names, hence the switch plus a `.for` loop in the
+Makefile include; editing that include does not trigger a rebuild, so delete the objects.
 
 **Bus cycles through the PBX bridge** (`sysctl machdep.iotime`, 2000 accesses each, interrupts off):
 every access to an I/O register costs 440–550 ns, whatever the device (Baboon 506/441 ns read/write,

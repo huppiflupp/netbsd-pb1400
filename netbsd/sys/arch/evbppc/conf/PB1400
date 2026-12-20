@@ -24,6 +24,7 @@ options 	MODULAR
 # -ftrivial-auto-var-init=pattern costs memory instructions in every function).
 makeoptions	CPUFLAGS="-ftrivial-auto-var-init=uninitialized"
 makeoptions	COPY_SYMTAB=1		# Symbol table: without it no module loads (kobj: symbol not found)
+makeoptions	PB1400_MIXOPT=1		# -Os, hot path -O2 (file list in Makefile.pb1400.inc)
 options 	MODULAR_DEFAULT_AUTOLOAD
 
 # compat_netbsd50 removed: compat_50..100 load as modules on demand
