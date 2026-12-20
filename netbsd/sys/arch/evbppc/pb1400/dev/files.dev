@@ -17,7 +17,7 @@ file	dev/ic/z8530tty.c			zstty needs-flag
 # (keyboard, mouse/trackpad). Hangs on VIA1 and is addressed via the
 # shift register (PB4/PB3). The ADB part (dev/adb/files.adb)
 # is included via files.pb1400 (define adb_bus).
-device	pbpmu : adb_bus
+device	pbpmu : adb_bus, sysmon_envsys
 attach	pbpmu at mainbus
 file	arch/evbppc/pb1400/dev/pbpmu.c	pbpmu
 

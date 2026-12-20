@@ -32,16 +32,20 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/systm.h>
 #include <sys/device.h>
 #include <sys/cpu.h>
+#include <sys/sysctl.h>
 
 #include <uvm/uvm.h>
 
 #include <powerpc/spr.h>
 #include <powerpc/oea/spr.h>
+#include <powerpc/oea/hid.h>
+#include <powerpc/psl.h>
 
 #include <arch/evbppc/pb1400/pb1400var.h>
 #include <arch/evbppc/pb1400/mainbus.h>
 
 static int	cpu_match(device_t, cfdata_t, void *);
+static void	pb1400_idlespin(void);
 static void	cpu_attach(device_t, device_t, void *);
 
 CFATTACH_DECL_NEW(cpu, 0, cpu_match, cpu_attach, NULL, NULL);
@@ -114,6 +118,7 @@ cpu_attach(device_t parent, device_t self, void *aux)
 	    PB1400_L2_COLORS);
 #endif
 	ci->ci_data.cpu_cc_freq = cpu_timebase;
+	ci->ci_idlespin = pb1400_idlespin;
 	pb1400_cpu_clock();
 	if (pb1400_cpu_hz != 0)
 		aprint_normal_dev(self, "%u.%02u MHz, Bus %u.%02u MHz\n",
@@ -166,4 +171,118 @@ md_procfs_cpuinfo(char *buf, size_t *len)
 		    pb1400_bi.bi_machine_id, (u_int)(ctob(physmem) >> 20));
 	*len = n < *len ? n : *len;
 	return 0;
+}
+
+/*
+ * Idle loop with statistics (2026-12-20).  machdep.idle_mode: 0 = spin (no
+ * power saving), 1 = DOZE (603e default in NetBSD), 2 = NAP.  The 603e enters
+ * the mode selected in HID0 when MSR[POW] is set; an interrupt wakes it.  In
+ * NAP the caches no longer snoop the bus.  That is safe here: nothing on the
+ * 1400 masters the memory bus besides the CPU (IDE, PC Card, SCSI and floppy
+ * are programmed I/O, sound and video have their own buffers).  The time base
+ * and decrementer keep running in both modes.
+ * machdep.idle_stat: "wakeups W idle_tb I tb T" (cumulative), so idle share =
+ * dI/dT and wakeups/s = dW/(dT/timebase) over an interval.
+ */
+static int pb_idle_mode = 1;
+static volatile uint64_t pb_idle_wakeups, pb_idle_tb;
+
+static inline uint64_t
+pb_idle_mftb(void)
+{
+	uint32_t hi, lo, hi2;
+
+	do {
+		__asm volatile("mftbu %0; mftb %1; mftbu %2"
+		    : "=r"(hi), "=r"(lo), "=r"(hi2));
+	} while (hi != hi2);
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static void
+pb1400_idlespin(void)
+{
+	register_t msr;
+	uint64_t t0;
+
+	if (pb_idle_mode == 0 || powersave <= 0)
+		return;
+	t0 = pb_idle_mftb();
+	__asm volatile(
+		"sync;"
+		"mfmsr	%0;"
+		"oris	%0,%0,%1@h;"	/* enter power saving mode */
+		"mtmsr	%0;"
+		"isync;"
+	    :	"=r"(msr)
+	    :	"J"(PSL_POW));
+	pb_idle_tb += pb_idle_mftb() - t0;
+	pb_idle_wakeups++;
+}
+
+static void
+pb_idle_set_hid0(int mode)
+{
+	register_t hid0;
+	int s;
+
+	s = splhigh();
+	hid0 = mfspr(SPR_HID0);
+	hid0 &= ~(HID0_DOZE | HID0_NAP | HID0_SLEEP);
+	if (mode == 2)
+		hid0 |= HID0_NAP | HID0_DPM;
+	else
+		hid0 |= HID0_DOZE | HID0_DPM;
+	__asm volatile("sync");
+	mtspr(SPR_HID0, hid0);
+	__asm volatile("sync; isync");
+	splx(s);
+}
+
+static int
+sysctl_pb_idle_mode(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	int val = pb_idle_mode, error;
+
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+	if (val < 0 || val > 2)
+		return EINVAL;
+	pb_idle_set_hid0(val);
+	pb_idle_mode = val;
+	return 0;
+}
+
+static int
+sysctl_pb_idle_stat(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	char buf[96];
+	uint64_t w, i, t;
+	int s;
+
+	s = splhigh();
+	w = pb_idle_wakeups;
+	i = pb_idle_tb;
+	t = pb_idle_mftb();
+	splx(s);
+	snprintf(buf, sizeof(buf), "wakeups %llu idle_tb %llu tb %llu",
+	    (unsigned long long)w, (unsigned long long)i, (unsigned long long)t);
+	node.sysctl_data = buf;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
+SYSCTL_SETUP(sysctl_pb_idle_setup, "PB1400 idle mode")
+{
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
+	    CTLTYPE_INT, "idle_mode",
+	    SYSCTL_DESCR("Idle: 0 = spin, 1 = DOZE, 2 = NAP"),
+	    sysctl_pb_idle_mode, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
+	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
+	    CTLTYPE_STRING, "idle_stat",
+	    SYSCTL_DESCR("Idle statistics: wakeups, time base ticks idle, time base now"),
+	    sysctl_pb_idle_stat, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
 }

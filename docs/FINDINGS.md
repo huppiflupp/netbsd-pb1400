@@ -169,6 +169,34 @@ The ROM ejects a PC Card CF card on every restart, so the root file system moved
 disk: the HFS partition was shrunk and an Apple partition named "NetBSD-root" added; the kernel
 finds it via `root=NAME=NetBSD-root` (dk1 via the Apple partition map wedge).
 
+## Power management (PMU)
+
+The PMU commands were taken from a trace of Mac OS 7.6 booting in the emulator (`PB_PMU_LOG=1`):
+- **Battery:** `0x6f` with length byte 0 returns 6 bytes: format, flags (bit 0 AC adapter, bit 1 charging,
+  bit 2 battery present), charge, maximum charge, current (signed), voltage (formats 3/4; format 5 has
+  16-bit values). Without a battery the real machine answers `ff 01 …` (format 0xff, only the AC bit).
+  `pbpmu` reports this through envsys (`envstat`).
+- **Backlight:** `0x41` with one data byte (Mac OS sends 0x7f at startup, after `d9 00`).
+- **Sleep:** the ROM ORs 0x38 into the M2 interrupt control byte (0x50F2A003), sends `0x7f` with the four
+  bytes "MATT" and marks the Power Manager globals with 'SARA' at `[$D18]+$112` (wake vector at `+$12`).
+  `0x7e` + "MATT" is power off. The PowerPC reset vector takes a warm path (via a table at SPRG3) only after
+  a soft reset with HID0[NHR] still set; whether the PMU wakes the CPU with a soft or a hard reset is not yet
+  known. `hw.pbpmu_sleeptest` is a diagnostic for exactly that question (installs a soft-reset stub at 0x100).
+
+**Idle:** NetBSD already selects DOZE on the 603e; an idle loop with counters (`machdep.idle_stat`) shows the
+CPU really sleeps 96 % of the idle time with ~106 wakeups/s (HZ=100). NAP (`machdep.idle_mode=2`) works too
+(no bus master besides the CPU, so the missing cache snooping does not matter): stable under disk and network
+load with checksums, ping latency unchanged. Without a battery or a power meter the saving is not measured.
+
+## Loadable PC Card drivers
+
+`sys/arch/evbppc/pb1400/modules/pcmcia_module.c` is generic module glue: a module directory under
+`sys/modules/` only needs a Makefile (`-DPCMCIA_MODULE_NAME=…`, the MI driver sources) and an ioconf file
+(`pseudo-root pcmcia*` and `xx* at pcmcia? function ?`). `config_init_component()` rescans the pcmcia buses,
+so an inserted card attaches on `modload` and detaches on `modunload`. Modules are built with stricter
+warnings than the kernel (`-Wno-sign-compare` needed for the MI drivers) and must create the `opt_*.h` /
+needs-flag headers themselves. A driver must not also be built into the kernel (duplicate symbols).
+
 ## Serial port
 
 The Mac OS ROM powers the external port (SCC channel A) in `SerialPower` like this: PMU command 0x11

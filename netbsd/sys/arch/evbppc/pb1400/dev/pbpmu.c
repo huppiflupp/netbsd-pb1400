@@ -84,6 +84,11 @@ __KERNEL_RCSID(0, "$NetBSD$");
 #include <sys/intr.h>
 #include <sys/callout.h>
 #include <sys/sysctl.h>
+#include <dev/sysmon/sysmonvar.h>
+#include <uvm/uvm_extern.h>
+#include <powerpc/psl.h>
+#include <powerpc/spr.h>
+#include <machine/cpu.h>
 
 #include <dev/clock_subr.h>
 #include <dev/adb/adbvar.h>
@@ -159,6 +164,9 @@ struct pbpmu_softc {
 	int sc_intr_count;		/* Interrupts since the last watchdog run */
 	int sc_quiet;			/* Watchdog runs without interrupt */
 	int sc_rescued;		/* Messages retrieved by the watchdog */
+	/* battery (envsys) */
+	struct sysmon_envsys *sc_sme;
+	envsys_data_t sc_sens[6];
 };
 
 static int	pbpmu_match(device_t, cfdata_t, void *);
@@ -325,6 +333,246 @@ pbpmu_sysctl_power(SYSCTLFN_ARGS)
 	return (n < 0) ? EIO : 0;
 }
 
+/*
+ * hw.pbpmu_battery: raw reply of the smart battery command 0x6f (sent like
+ * Mac OS does on the 1400: length byte 0, no arguments), as hex bytes.
+ */
+static int
+pbpmu_sysctl_battery(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	struct pbpmu_softc *sc = pbpmu_sc_power;
+	uint8_t resp[16];
+	char buf[3 * 16 + 1];
+	int n, i, len;
+
+	if (sc == NULL)
+		return ENODEV;
+	memset(resp, 0, sizeof(resp));
+	n = pbpmu_send(sc, 0x6f, 0, NULL, sizeof(resp), resp);
+	if (n < 0)
+		return EIO;
+	buf[0] = '\0';
+	len = 0;
+	for (i = 1; i < uimin(n, (int)sizeof(resp)); i++)
+		len += snprintf(buf + len, sizeof(buf) - len, "%s%02x",
+		    i > 1 ? " " : "", resp[i]);
+	node.sysctl_data = buf;
+	return sysctl_lookup(SYSCTLFN_CALL(&node));
+}
+
+/*
+ * hw.pbpmu_brightness: backlight via PMU command 0x41 (one data byte, Mac OS
+ * sends 0x7f at startup).  Reads return the last value written (-1 = unknown).
+ */
+static int pbpmu_brightness = -1;
+
+static int
+pbpmu_sysctl_brightness(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	struct pbpmu_softc *sc = pbpmu_sc_power;
+	uint8_t arg[1], resp[4];
+	int val = pbpmu_brightness, error, n;
+
+	if (sc == NULL)
+		return ENODEV;
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL)
+		return error;
+	if (val < 0 || val > 0x7f)
+		return EINVAL;
+	arg[0] = val;
+	n = pbpmu_send(sc, 0x41, 1, arg, sizeof(resp), resp);
+	if (n < 0)
+		return EIO;
+	pbpmu_brightness = val;
+	return 0;
+}
+
+/*
+ * Battery via the smart battery command 0x6f, as Mac OS uses it on the 1400
+ * (length byte 0, no arguments).  Reply: format, flags (bit 0 AC adapter,
+ * bit 1 charging, bit 2 battery present), then for formats 3/4 one byte each
+ * charge, maximum charge, current (signed), voltage; format 5 has 16-bit
+ * values.  Without a battery the machine answers format 0xff, flags 0x01.
+ * Voltage and current are reported raw: their scale is not known yet.
+ */
+enum { PBPMU_S_AC, PBPMU_S_PRESENT, PBPMU_S_CHARGING, PBPMU_S_CHARGE,
+       PBPMU_S_CURRENT, PBPMU_S_VOLTAGE, PBPMU_S_NUM };
+
+static void
+pbpmu_battery_refresh(struct sysmon_envsys *sme, envsys_data_t *edata)
+{
+	struct pbpmu_softc *sc = sme->sme_cookie;
+	uint8_t r[16];
+	int n, fmt, flags, charge = 0, max = 0, cur = 0, volt = 0, valid = 0;
+
+	memset(r, 0, sizeof(r));
+	n = pbpmu_send(sc, 0x6f, 0, NULL, sizeof(r), r);
+	/* r[0] is the command byte, the reply starts at r[1] */
+	if (n < 3) {
+		edata->state = ENVSYS_SINVALID;
+		return;
+	}
+	fmt = r[1];
+	flags = r[2];
+	if ((fmt == 3 || fmt == 4) && n >= 7) {
+		charge = r[3]; max = r[4]; cur = (int8_t)r[5]; volt = r[6];
+		valid = 1;
+	} else if (fmt == 5 && n >= 11) {
+		charge = (r[3] << 8) | r[4]; max = (r[5] << 8) | r[6];
+		cur = (int16_t)((r[7] << 8) | r[8]); volt = (r[9] << 8) | r[10];
+		valid = 1;
+	}
+	if (!(flags & 0x04))
+		valid = 0;
+
+	edata->state = ENVSYS_SVALID;
+	switch (edata->sensor) {
+	case PBPMU_S_AC:
+		edata->value_cur = (flags & 0x01) != 0;
+		break;
+	case PBPMU_S_PRESENT:
+		edata->value_cur = (flags & 0x04) != 0;
+		break;
+	case PBPMU_S_CHARGING:
+		edata->value_cur = (flags & 0x02) != 0;
+		break;
+	case PBPMU_S_CHARGE:
+		if (!valid || max == 0)
+			edata->state = ENVSYS_SINVALID;
+		else
+			edata->value_cur = uimin(100, charge * 100 / max);
+		break;
+	case PBPMU_S_CURRENT:
+		if (!valid)
+			edata->state = ENVSYS_SINVALID;
+		else
+			edata->value_cur = cur;
+		break;
+	case PBPMU_S_VOLTAGE:
+		if (!valid)
+			edata->state = ENVSYS_SINVALID;
+		else
+			edata->value_cur = volt;
+		break;
+	}
+}
+
+static void
+pbpmu_battery_attach(struct pbpmu_softc *sc)
+{
+	static const struct {
+		const char *desc;
+		int units;
+	} s[PBPMU_S_NUM] = {
+		{ "AC adapter",		ENVSYS_INDICATOR },
+		{ "battery present",	ENVSYS_INDICATOR },
+		{ "charging",		ENVSYS_INDICATOR },
+		{ "charge (%)",		ENVSYS_INTEGER },
+		{ "current (raw)",	ENVSYS_INTEGER },
+		{ "voltage (raw)",	ENVSYS_INTEGER },
+	};
+	int i;
+
+	sc->sc_sme = sysmon_envsys_create();
+	sc->sc_sme->sme_name = device_xname(sc->sc_dev);
+	sc->sc_sme->sme_cookie = sc;
+	sc->sc_sme->sme_refresh = pbpmu_battery_refresh;
+	sc->sc_sme->sme_class = SME_CLASS_BATTERY;
+	for (i = 0; i < PBPMU_S_NUM; i++) {
+		sc->sc_sens[i].units = s[i].units;
+		sc->sc_sens[i].state = ENVSYS_SINVALID;
+		strlcpy(sc->sc_sens[i].desc, s[i].desc, sizeof(sc->sc_sens[i].desc));
+		if (sysmon_envsys_sensor_attach(sc->sc_sme, &sc->sc_sens[i]))
+			goto fail;
+	}
+	if (sysmon_envsys_register(sc->sc_sme))
+		goto fail;
+	return;
+fail:
+	aprint_error_dev(sc->sc_dev, "unable to register battery sensors\n");
+	sysmon_envsys_destroy(sc->sc_sme);
+	sc->sc_sme = NULL;
+}
+
+/*
+ * hw.pbpmu_sleeptest=1 (diagnostic, 2026-12-20): put the machine to sleep the
+ * way the Mac OS ROM does (M2-ICR |= 0x38, PMU 0x7f 'MATT', CPU in SLEEP) and
+ * find out how the PMU wakes it.  A soft reset lands in a stub at 0x100 that
+ * resumes here; a hard reset reboots the machine.  Devices are not
+ * reinitialised.
+ */
+extern uint32_t pb_sleep_save[];
+extern char pb_sreset_stub[], pb_sreset_stub_end[];
+int pb_sleep_enter(void);
+
+static int
+pbpmu_sysctl_sleeptest(SYSCTLFN_ARGS)
+{
+	struct sysctlnode node = *rnode;
+	struct pbpmu_softc *sc = pbpmu_sc_power;
+	volatile uint8_t *icr = (volatile uint8_t *)0x50f2a003;
+	static uint8_t vec_save[256];
+	uint8_t arg[4] = { 'M', 'A', 'T', 'T' }, resp[4], icr_old;
+	size_t sz = pb_sreset_stub_end - pb_sreset_stub;
+	register_t msr;
+	uint32_t tb0, tb1, a;
+	int val = 0, error, n, s, woke;
+
+	node.sysctl_data = &val;
+	error = sysctl_lookup(SYSCTLFN_CALL(&node));
+	if (error || newp == NULL || val != 1)
+		return error;
+	if (sc == NULL)
+		return ENODEV;
+	if (sz > sizeof(vec_save))
+		return EINVAL;
+
+	printf("pbpmu: sleep test: going to sleep, wake with a key\n");
+	delay(500000);
+	s = splhigh();
+	msr = mfmsr();
+	mtmsr(msr & ~PSL_EE);
+
+	memcpy(vec_save, (void *)0x100, sz);
+	memcpy((void *)0x100, pb_sreset_stub, sz);
+	__syncicache((void *)0x100, sz);
+	memset(pb_sleep_save, 0, 128);
+	for (a = 0; a < (uint32_t)ctob(physmem); a += 32)
+		__asm volatile("dcbf 0,%0" :: "r"(a) : "memory");
+	__asm volatile("sync");
+
+	icr_old = *icr;
+	*icr = icr_old | 0x38;
+	__asm volatile("eieio; sync");
+	n = pbpmu_send(sc, 0x7f, 4, arg, sizeof(resp), resp);
+	if (n < 0) {
+		woke = -1;
+		tb0 = tb1 = 0;
+	} else {
+		__asm volatile("mftb %0" : "=r"(tb0));
+		woke = pb_sleep_enter();
+		__asm volatile("mftb %0" : "=r"(tb1));
+	}
+
+	*icr = icr_old & 0x7f;
+	__asm volatile("eieio; sync");
+	memcpy((void *)0x100, vec_save, sz);
+	__syncicache((void *)0x100, sz);
+	mtmsr(msr);
+	splx(s);
+
+	printf("pbpmu: sleep test: PMU reply %d (%#x), woke %d, marker %08x, "
+	    "srr0 %08x srr1 %08x, tb sleep %u wake-stub %u\n", n, resp[0], woke,
+	    pb_sleep_save[29], pb_sleep_save[26], pb_sleep_save[27],
+	    tb1 - tb0, pb_sleep_save[28] - tb0);
+	pbpmu_init(sc);
+	return 0;
+}
+
 static void
 pbpmu_sysctl_setup(void)
 {
@@ -336,6 +584,15 @@ pbpmu_sysctl_setup(void)
 		sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
 		    CTLTYPE_INT, sysctl_names[i], SYSCTL_DESCR("PMU power control (0x10/0x18 resp. 0x11/0x19)"),
 		    pbpmu_sysctl_power, 0, (void *)(intptr_t)i, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+	sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT,
+	    CTLTYPE_STRING, "pbpmu_battery", SYSCTL_DESCR("PMU smart battery reply (0x6f), hex"),
+	    pbpmu_sysctl_battery, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+	sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
+	    CTLTYPE_INT, "pbpmu_brightness", SYSCTL_DESCR("Backlight level for PMU command 0x41 (0-127)"),
+	    pbpmu_sysctl_brightness, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
+	sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
+	    CTLTYPE_INT, "pbpmu_sleeptest", SYSCTL_DESCR("Write 1: sleep diagnostic (PMU 0x7f)"),
+	    pbpmu_sysctl_sleeptest, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
 }
 
 static void
@@ -401,6 +658,7 @@ pbpmu_attach(device_t parent, device_t self, void *aux)
 	/* no PMU command at startup (k48 2026-12-19); only via sysctl */
 	pbpmu_sc_power = sc;
 	pbpmu_sysctl_setup();
+	pbpmu_battery_attach(sc);
 
 	callout_init(&sc->sc_watchdog, 0);
 	callout_setfunc(&sc->sc_watchdog, pbpmu_watchdog, sc);

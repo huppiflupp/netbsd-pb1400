@@ -260,6 +260,94 @@ _C_LABEL(disable_intr):
 	mtmsr	%r3
 	blr
 
+
+/*
+ * Sleep diagnostic (2026-12-20).  pb_sleep_enter() saves the non-volatile
+ * state, selects SLEEP in HID0 and sets MSR[POW] with interrupts off.  If
+ * the PMU wakes the CPU with a soft reset, the stub copied to 0x100 records
+ * SRR0/SRR1/TB and a 'WAKE' marker in pb_sleep_save and returns to label 1
+ * with the saved MSR; pb_sleep_enter() then returns 1.
+ * pb_sleep_save layout (bytes): 0 r1, 4 r2, 8 r13-r31, 84 LR, 88 CR,
+ * 92 MSR, 96 resume PC, 100 HID0, 104 SRR0, 108 SRR1, 112 TB, 116 marker.
+ */
+	.data
+	.align	5
+	.globl	_C_LABEL(pb_sleep_save)
+_C_LABEL(pb_sleep_save):
+	.space	128
+	.text
+
+	.globl	_C_LABEL(pb_sleep_enter)
+_C_LABEL(pb_sleep_enter):
+	lis	%r4, _C_LABEL(pb_sleep_save)@ha
+	addi	%r4, %r4, _C_LABEL(pb_sleep_save)@l
+	stw	%r1, 0(%r4)
+	stw	%r2, 4(%r4)
+	stmw	%r13, 8(%r4)
+	mflr	%r5
+	stw	%r5, 84(%r4)
+	mfcr	%r5
+	stw	%r5, 88(%r4)
+	mfmsr	%r5
+	stw	%r5, 92(%r4)
+	lis	%r5, 1f@ha
+	addi	%r5, %r5, 1f@l
+	stw	%r5, 96(%r4)
+	mfspr	%r5, SPR_HID0
+	stw	%r5, 100(%r4)
+	dcbf	0, %r4
+	sync
+	lis	%r6, (HID0_DOZE | HID0_NAP | HID0_SLEEP)@h
+	andc	%r5, %r5, %r6
+	lis	%r6, HID0_SLEEP@h
+	or	%r5, %r5, %r6
+	sync
+	mtspr	SPR_HID0, %r5
+	sync
+	isync
+	mfmsr	%r5
+	oris	%r5, %r5, PSL_POW@h
+2:	sync
+	mtmsr	%r5
+	isync
+	b	2b
+1:	lis	%r4, _C_LABEL(pb_sleep_save)@ha
+	addi	%r4, %r4, _C_LABEL(pb_sleep_save)@l
+	lwz	%r1, 0(%r4)
+	lwz	%r2, 4(%r4)
+	lmw	%r13, 8(%r4)
+	lwz	%r5, 84(%r4)
+	mtlr	%r5
+	lwz	%r5, 88(%r4)
+	mtcr	%r5
+	lwz	%r5, 100(%r4)
+	sync
+	mtspr	SPR_HID0, %r5
+	sync
+	isync
+	li	%r3, 1
+	blr
+
+	.globl	_C_LABEL(pb_sreset_stub), _C_LABEL(pb_sreset_stub_end)
+_C_LABEL(pb_sreset_stub):
+	lis	%r3, _C_LABEL(pb_sleep_save)@ha
+	addi	%r3, %r3, _C_LABEL(pb_sleep_save)@l
+	mfspr	%r4, SPR_SRR0
+	stw	%r4, 104(%r3)
+	mfspr	%r4, SPR_SRR1
+	stw	%r4, 108(%r3)
+	mftb	%r4
+	stw	%r4, 112(%r3)
+	lis	%r4, 0x5741
+	ori	%r4, %r4, 0x4b45
+	stw	%r4, 116(%r3)
+	lwz	%r4, 92(%r3)
+	mtspr	SPR_SRR1, %r4
+	lwz	%r4, 96(%r3)
+	mtspr	SPR_SRR0, %r4
+	rfi
+_C_LABEL(pb_sreset_stub_end):
+
 #include <powerpc/powerpc/locore_subr.S>
 /* Kernel entry loads only SR12-14 (see RESTORE_KERN_SRS in trap_subr.S) */
 #define PB1400_LAZY_SR 1
