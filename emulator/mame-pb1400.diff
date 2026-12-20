@@ -1401,10 +1401,10 @@ index 00000000..82a2e99a
 +#endif  /* MAME_APPLE_ECSC_H */
 diff --git a/src/mame/apple/macpb1400.cpp b/src/mame/apple/macpb1400.cpp
 new file mode 100644
-index 00000000..ac5e2548
+index 00000000..1d0178e2
 --- /dev/null
 +++ b/src/mame/apple/macpb1400.cpp
-@@ -0,0 +1,1260 @@
+@@ -0,0 +1,1272 @@
 +// license:BSD-3-Clause
 +// copyright-holders:pb1400 project
 +/****************************************************************************
@@ -1576,13 +1576,18 @@ index 00000000..ac5e2548
 +	// PB_BAY=silent: the expansion bay IDE channel does not answer; accesses cause a machine check.
 +	bool m_whitney_edge = false;
 +	bool m_icr_pending = false;
++	int m_icr_trace = 0;        // PB_ICR_TRACE=<n>: log the first n IPL/ICR events
 +	// PB_WHITNEY_RULE (only with PB_WHITNEY=edge), unproven test models for how the pending bit is set
 +	// and which level the ICR shows (hypotheses from an analysis of 2026-12-19):
 +	//   raw     (default): every newly rising source line sets pending; ICR shows the highest live level
 +	//   encoded: only a rise of the highest live level sets pending (priority encoder in front of PBX)
 +	//   winner : every rising line sets pending and stores the highest live level at that moment; the
 +	//            ICR shows that stored level while its line is still high, otherwise 0 (keeps ICR 0x80)
-+	enum { WR_RAW, WR_ENCODED, WR_WINNER } m_whitney_rule = WR_RAW;
++	//   sticky : the pending bit is a sticky latch set by every rising line, but live levels above the mask
++//            still interrupt and show in the ICR after an acknowledge (level-triggered plus latch). Default
++//            under PB_REAL=1: it keeps the measured fact (ICR 0x80 without a level until acknowledged, k17)
++//            and lets the Mac OS 7.6 ROM start, which hangs at the grey screen with raw/encoded/winner.
++	enum { WR_RAW, WR_ENCODED, WR_WINNER, WR_STICKY } m_whitney_rule = WR_RAW;
 +	u8 m_icr_winner = 0;
 +	int icr_level() const;
 +	bool m_slot_edge = false;
@@ -1598,10 +1603,10 @@ index 00000000..ac5e2548
 +	// without an acknowledge within PB_IRQ_SCENARIO_HOLD_MS, default 50, the event is signalled normally).
 +	// A controlled event order, not a claim about the real cause of the k49 keyboard loss.
 +	bool m_scn_pmu_before_ack = false;
-+	// PB_IDE_PIO_NS=<ns> (opt-in, e.g. 900): bus time per 16-bit ATA data word through PBX and Baboon,
++	// PB_IDE_PIO_NS=<ns> (900 under PB_REAL=1): bus time per 16-bit ATA data word through PBX and Baboon,
 +	// charged to the CPU (real HW: ~2.2 MB/s = ~900 ns per word). 0 = free (old behaviour).
-+	// Not part of PB_REAL: with 900 ns the Mac OS 7.6 ROM start stalls at the "Welcome"/startup screen
-+	// (100 ns is fine), which the real machine does not do, so this crude model is not trusted yet.
++	// The Mac OS start stall seen with 900 ns came from the edge-only Whitney rule (lost VIA1 interrupt)
++	// and from a damaged disk image; with the sticky rule Mac OS 7.6 reaches the Finder.
 +	int m_pio_word_cycles = 0;
 +	u64 m_pio_words = 0;
 +	// PB_IDE_TIMING_REG=1 (PB_REAL=1): Baboon ATA timing register at 0x50f1a040 (16 bit), stored and read
@@ -1716,13 +1721,15 @@ index 00000000..ac5e2548
 +		return v && (!value || !strcmp(v, value));
 +	};
 +	const bool real = env_on("PB_REAL", "1");
++	if (const char *t = getenv("PB_ICR_TRACE")) m_icr_trace = atoi(t);
 +	m_whitney_edge = real ? !env_on("PB_WHITNEY", "level") : env_on("PB_WHITNEY", "edge");
 +	m_slot_edge = real ? !env_on("PB_SLOT_EDGE", "0") : env_on("PB_SLOT_EDGE", "1");
 +	m_bay_silent = env_on("PB_BAY", "silent");
 +	if (env_on("PB_WHITNEY_RULE", "encoded")) m_whitney_rule = WR_ENCODED;
 +	else if (env_on("PB_WHITNEY_RULE", "winner")) m_whitney_rule = WR_WINNER;
++	else if (env_on("PB_WHITNEY_RULE", "sticky") || (real && !getenv("PB_WHITNEY_RULE"))) m_whitney_rule = WR_STICKY;
 +	if (m_whitney_edge && m_whitney_rule != WR_RAW)
-+		osd_printf_info("macpb1400: Whitney pending rule %s (test model)\n", m_whitney_rule == WR_ENCODED ? "encoded" : "winner");
++		osd_printf_info("macpb1400: Whitney pending rule %s\n", m_whitney_rule == WR_ENCODED ? "encoded" : m_whitney_rule == WR_WINNER ? "winner (test model)" : "sticky");
 +	m_pmu_via2_only = real ? !env_on("PB_PMU_WIRING", "legacy-both") : env_on("PB_PMU_WIRING", "via2");
 +	if (m_pmu_via2_only)
 +		osd_printf_info("macpb1400: PMU handshake only on pseudo-VIA2 PB2/PB1\n");
@@ -1738,7 +1745,7 @@ index 00000000..ac5e2548
 +		osd_printf_info("macpb1400: IRQ scenario pmu-before-ack from %.1f s, %d time(s), hold up to %d ms\n", from, count, hold);
 +	}
 +	{
-+		int ns = 0;
++		int ns = real ? 900 : 0;
 +		if (const char *p = getenv("PB_IDE_PIO_NS"))
 +			ns = atoi(p);
 +		m_pio_word_cycles = int(u64(ns) * m_maincpu->clock() / 1'000'000'000);
@@ -1909,6 +1916,7 @@ index 00000000..ac5e2548
 +	if (old != m_ipl_pending)
 +	{
 +		LOGMASKED(LOG_IRQ, "IPL mask %02x\n", m_ipl_pending);
++		if (m_icr_trace > 0) { m_icr_trace--; osd_printf_info("ICRT %.6f ipl %02x->%02x pend %d mask %d pc %08x\n", machine().time().as_double(), old, m_ipl_pending, m_icr_pending, m_icr_mask, u32(m_maincpu->pc())); }
 +		auto highest = [] (u8 m) { int l = 0; for (int i = 7; i > 0; i--) if (BIT(m, i)) { l = i; break; } return l; };
 +		if (m_whitney_rule == WR_ENCODED)
 +		{
@@ -1941,7 +1949,9 @@ index 00000000..ac5e2548
 +{
 +	const int level = icr_level();
 +	bool line;
-+	if (m_whitney_edge)
++	if (m_whitney_edge && m_whitney_rule == WR_STICKY)
++		line = (m_icr_pending && level == 0) || level > m_icr_mask;
++	else if (m_whitney_edge)
 +		line = m_icr_pending && (level == 0 || level > m_icr_mask);
 +	else
 +		line = level > m_icr_mask;
@@ -1952,9 +1962,10 @@ index 00000000..ac5e2548
 +{
 +	const u8 level = icr_level();
 +	if (m_whitney_edge)
-+		m_icr = m_icr_pending ? (0x80 | level) : 0;
++		m_icr = (m_icr_pending || (m_whitney_rule == WR_STICKY && level)) ? (0x80 | level) : 0;
 +	else
 +		m_icr = level ? (0x80 | level) : 0;
++	if (m_icr_trace > 0 && !machine().side_effects_disabled()) { m_icr_trace--; osd_printf_info("ICRT %.6f r %02x ipl %02x mask %d pc %08x\n", machine().time().as_double(), m_icr, m_ipl_pending, m_icr_mask, u32(m_maincpu->pc())); }
 +	return m_icr;
 +}
 +
@@ -1972,6 +1983,7 @@ index 00000000..ac5e2548
 +				"VIA1 IFR %02x IER %02x\n", data, ipl_before, m_ipl_pending, pend_before, m_icr_pending,
 +				m_via1->read(via6522_device::VIA_IFR), m_via1->read(via6522_device::VIA_IER));
 +	}
++	if (m_icr_trace > 0) { m_icr_trace--; osd_printf_info("ICRT %.6f w %02x ipl %02x pend %d pc %08x\n", machine().time().as_double(), data, m_ipl_pending, m_icr_pending, u32(m_maincpu->pc())); }
 +	m_icr = data;
 +	m_icr_mask = (data >> 3) & 7;
 +	if (data & 0x80)

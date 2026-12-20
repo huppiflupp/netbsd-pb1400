@@ -219,11 +219,21 @@ The serial console on real hardware is therefore still unverified; a new cable i
 - Performance: a reuse cache keyed by physical page and a high-water mark for dynamic TLB flushes
   took the emulator from 60–90 % to ≈940 % real time.
 
-Real-hardware behaviour that let bugs slip past the emulator is now modelled behind `PB_REAL=1`
-(or separate switches), each checked with an old kernel that failed on the real machine and a later
-one that works: Whitney ICR edge latching, edge-only slot line on VIA2 CA1, CIS invalid for 300 ms
-after power-on, machine check from a silent media bay, PMU handshake wired only via VIA2, PC Card
-REG# honoured for I/O, latched TREX card interrupt, PC Card Vcc reaching the card, PMU power reply
-bytes. Opt-in: IDE PIO at ~900 ns per word, silent serial line, CF eject on reboot, and an
-unproven "winner" ICR rule that reproduces a keyboard death seen with one kernel. Still not
-modelled: caches and memory timing.
+Real-hardware behaviour that let bugs slip past the emulator is modelled behind `PB_REAL=1` (the
+default of `emu/start.sh` when no other switches are given), each checked with an old kernel that
+failed on the real machine and a later one that works: Whitney ICR pending latch, edge-only slot line
+on VIA2 CA1, CIS invalid for 300 ms after power-on, machine check from a silent media bay, PMU
+handshake wired only via VIA2, PC Card REG# honoured for I/O, latched TREX card interrupt, PC Card Vcc
+reaching the card, PMU power reply bytes, IDE PIO at ~900 ns per 16-bit word. Opt-in: silent serial
+line, CF eject on reboot. Still not modelled: caches and memory timing.
+
+**Whitney rule, checked against the Mac OS ROM.** A purely edge-triggered ICR model (a level that is
+still asserted when the ICR is acknowledged is never reported again) hung the Mac OS 7.6 start at the
+grey screen: the ROM's 68k emulator acknowledges (`b9`) while VIA1 is still asserted and then polls the
+ICR, which read `00`, so the VIA1 handler never ran again. The model now in `PB_REAL` ("sticky"): a
+rising line sets a pending latch that stays set without any level until acknowledged (ICR = 0x80, which
+the real machine does), but live levels above the mask still interrupt and show in the ICR. With it Mac
+OS 7.6 reaches the Finder (also with the IDE timing model), NetBSD boots and the regression kernels
+behave as on the real machine. The earlier "winner" rule, which reproduced a keyboard death seen with
+one kernel, hangs the Mac OS start too and is therefore ruled out as an explanation; that keyboard loss
+must come from the PMU / VIA shift-register side. `PB_ICR_TRACE=<n>` logs IPL and ICR events.
