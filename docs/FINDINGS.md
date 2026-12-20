@@ -94,7 +94,9 @@ Fixed; a candidate for rare hangs seen earlier.
 
 **TLB.** I/O (0x50000000) and VRAM (0x60000000) are mapped by DBATs, so drivers never take TLB
 misses there. The 603 TLB miss handlers now skip the CTR save/restore when the first PTE of the
-primary PTEG hits. Hash table size stays at 8192 PTEGs (4096: slot-0 hits drop from ~58 % to ~20 %).
+primary PTEG hits. Hash table size stays at 8192 PTEGs, measured with fork/COW/pipe benchmarks: 4096 PTEGs make fork 9 %
+slower (more misses on the slow path), 16384 make fork 5 % faster but pipe ping-pong 15 % slower and cost
+512 KB more.
 Mapping the VRAM cache-inhibited but not guarded (`sysctl machdep.vram_guarded=0`) gave no gain
 under X (x11perf within noise; X draws via the shadow framebuffer anyway), so the default stays.
 
@@ -106,6 +108,19 @@ parallel – no errors, no lost interrupts, no machine checks.
 machine too: shell, awk, gzip, bzip2, sort, sed, openssl within ±4 %; the CPU waits for memory). `-Os` makes binaries 25 %
 smaller but CPU-bound programs slower (awk +35 %). Under `-Os` gcc outlines register restores into
 libgcc's `_restgpr_*_x`, which breaks `ld.elf_so` and rump; build libc and `ld.elf_so` with `-O2`.
+For the kernel, `-Os` shrinks text from 3.04 to 2.26 MB (≈850 KB more free RAM) but makes the context switch
+18 % slower (pipe ping-pong 57 → 68 µs) and syscalls 5 % slower, so the kernel stays at `-O2`.
+
+**Bus cycles through the PBX bridge** (`sysctl machdep.iotime`, 2000 accesses each, interrupts off):
+every access to an I/O register costs 440–550 ns, whatever the device (Baboon 506/441 ns read/write,
+TREX 546/480 ns, Whitney 467 ns, even the PBX's own registers 546 ns); VIA1 takes 1.27 µs. That is
+11–14 cycles of the 25 MHz 68030-style I/O bus and caps any programmed I/O at ≈4 MB/s for 16-bit
+accesses. Stores to I/O are not posted: a write costs almost as much as a read.
+
+**PBX registers** (0x50F80000): register 0 bits 0/1 = bus clock class (bit 0 = 33 MHz); 0x10–0x1C =
+bank decoder (one nibble per 2 MB page, value = bank). Register 0x0C is the DRAM refresh interval:
+the ROM writes 0x308 / 0x410 / 0x4E0 for 25 / 33 / 40 MHz (≈31 clocks per µs), so it is no knob for
+memory access speed.
 
 ## PC Cards (TREX)
 
@@ -130,7 +145,14 @@ socket now stays powered while a card is inserted; only the card IRQ is turned o
 `if_ep_pcmcia` copies the handle before `pcmcia_io_map()`.
 
 **Network performance.** ep0 runs at 100baseTX full duplex; ssh transfers reach ≈320–380 KB/s,
-limited by the crypto on the 133 MHz CPU.
+limited by the crypto on the 133 MHz CPU. Raw TCP reaches ≈1.0 MB/s in and ≈0.88 MB/s out with the CPU at
+100 % system time: the time goes into the PC Card I/O cycles, not the FIFO copy loop.
+
+**Timing registers.** Apple's TREX socket services in the ROM (`SSSETWINDOW`, MacsBug names are in the ROM)
+program per socket +0x6 (memory window: bits 0–5 wait clocks from the CIS speed, bits 6–7 a clock
+factor), +0xA (I/O window timing) and +0x8 bit 3 (from the window attributes). On the real machine the
+3C574 socket has +0x6 = 0x48, +0xA = 0. Larger +0xA values cost 4–7 % throughput, so 0 is already the
+fastest. Setting +0x8 bit 3 kills the card's I/O immediately (do not try without a console).
 
 ## Disk
 
@@ -141,6 +163,15 @@ Throughput ≈ 2.2 MB/s (≈900 ns per 16-bit word through PBX and Baboon); ther
 The ROM ejects a PC Card CF card on every restart, so the root file system moved to the internal
 disk: the HFS partition was shrunk and an Apple partition named "NetBSD-root" added; the kernel
 finds it via `root=NAME=NetBSD-root` (dk1 via the Apple partition map wedge).
+
+## Serial port
+
+The Mac OS ROM powers the external port (SCC channel A) in `SerialPower` like this: PMU command 0x11
+with data 0x84, then it clears bits 2 and 7 of the Whitney byte at 0x50F96000 (active-low line
+driver enables); switching off sends 0x11/0x04 and sets the bits again. On the real machine both
+were already in the "on" state and the SCC transmits (TX interrupts match the characters sent), yet
+nothing arrived at the other end even under Mac OS with ZTerm, and the USB-serial adapter went hot.
+The serial console on real hardware is therefore still unverified; a new cable is needed.
 
 ## Emulator (MAME) notes
 

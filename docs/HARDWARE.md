@@ -52,7 +52,7 @@ References (not included here; get them from the original sources):
 | 0x50F1_C000 | 0x100 | TREX | one 0x10 block per socket |
 | 0x50F2_0000 | 0x100 | ECSC registers, CLUT at +0x40 | |
 | 0x50F2_A003 | 1 byte | M2 interrupt control register (ICR) | see below |
-| 0x50F8_0000 | 0x100 | PBX | 0x00 bus clock, 0x08 bank enables, 0x10–0x1C 2 MB page table |
+| 0x50F8_0000 | 0x100 | PBX | 0x00 bus clock, 0x08 bank enables, 0x0C DRAM refresh interval, 0x10–0x1C 2 MB page table |
 | 0x5FFF_FFF8 | 8 | machine ID | 0x0A07 = PowerBook 1400 (Gestalt 310) |
 | 0x6000_0000 | 1 MB | frame buffer | |
 | 0x8000_0000 | 64 MB | PC Card socket 0 memory/attribute | I/O space at +0x0400_0000 |
@@ -124,6 +124,7 @@ machine: 6.
 
 8-pin mini-DIN, RS-422 (SCC channel A). Pinout (Developer Note 5300, table 3-4): 1 HSKo, 2 HSKi,
 3 TxD−, 4 GND, 5 RxD−, 6 TxD+, 7 GPi, 8 RxD+. A standard RS-232 USB adapter works with the usual
-Mac modem cable plus null modem. **Open issue:** on the test machine no data arrives yet, even after
-switching the SCC power on through the PMU (commands 0x10/0x11); the transceiver may need another
-power bit.
+Mac modem cable plus null modem. Mac OS powers the port with PMU command 0x11/0x84 and clears bits 2
+and 7 (active-low driver enables) of the Whitney byte at 0x50F96000 (`sysctl machdep.scc_ctl`).
+**Open issue:** on the test machine no data arrives even under Mac OS with ZTerm, and a loopback at
+the cable end returned nothing; the cable/adapter chain is the prime suspect (see FINDINGS).

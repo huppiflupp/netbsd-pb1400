@@ -492,6 +492,22 @@ index 000000000..594bbc710
 +ident 		"PB1400_L2COLOR"
 +
 +#options 	PB1400_L2_COLORS=32	# now in PB1400
+diff --git a/sys/arch/evbppc/conf/PB1400_OS b/sys/arch/evbppc/conf/PB1400_OS
+new file mode 100644
+index 000000000..590fdef25
+--- /dev/null
++++ b/sys/arch/evbppc/conf/PB1400_OS
+@@ -0,0 +1,10 @@
++#	$NetBSD$
++#
++#	PB1400_OS -- PB1400 built with -Os instead of -O2 (smaller code for the 16 KB I-cache).
++#	Measurement kernel; compare with PB1400 on the real machine.
++
++include 	"arch/evbppc/conf/PB1400"
++
++ident 		"PB1400_OS"
++
++makeoptions	COPTS="-Os"
 diff --git a/sys/arch/evbppc/conf/PB1400_PTEG16K b/sys/arch/evbppc/conf/PB1400_PTEG16K
 new file mode 100644
 index 000000000..2845b5512
@@ -5621,10 +5637,10 @@ index 000000000..e4fd38b46
 +#include <powerpc/powerpc/pio_subr.S>
 diff --git a/sys/arch/evbppc/pb1400/machdep.c b/sys/arch/evbppc/pb1400/machdep.c
 new file mode 100644
-index 000000000..fdbdd533d
+index 000000000..314f27052
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/machdep.c
-@@ -0,0 +1,699 @@
+@@ -0,0 +1,975 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -6209,6 +6225,282 @@ index 000000000..fdbdd533d
 +	    SYSCTL_DESCR("VRAM BAT/PTE guarded bit (1 = I+G, 0 = I only)"),
 +	    pb1400_sysctl_vram_guarded, 0, NULL, 0,
 +	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++}
++
++/*
++ * machdep.scc_ctl: Whitney byte at 0x50f96000. The Mac OS ROM (SerialPower)
++ * clears bits 2 and 7 after powering the SCC via PMU command 0x11/0x84, and sets
++ * them again when switching the port off: active-low line driver enables.
++ * Reached 1:1 through DBAT1 (I+G).
++ */
++#define PB_SCC_CTL_PA	0x50f96000
++
++static int
++pb1400_sysctl_scc_ctl(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	volatile uint8_t *r = (volatile uint8_t *)PB_SCC_CTL_PA;
++	int v, error;
++
++	v = *r;
++	__asm volatile("eieio");
++	node.sysctl_data = &v;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL)
++		return error;
++	if (v < 0 || v > 0xff)
++		return EINVAL;
++	*r = v;
++	__asm volatile("eieio; sync");
++	return 0;
++}
++
++SYSCTL_SETUP(sysctl_pb1400_scc_ctl, "pb1400 SCC line driver control")
++{
++	sysctl_createv(clog, 0, NULL, NULL,
++	    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++	    CTLTYPE_INT, "scc_ctl",
++	    SYSCTL_DESCR("Whitney 0x50f96000 (bits 2, 7 = SCC drivers, active low)"),
++	    pb1400_sysctl_scc_ctl, 0, NULL, 0,
++	    CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++}
++
++/*
++ * machdep.trex.sN_rXX: raw TREX socket registers that the Mac OS ROM socket
++ * services program per window but our trex driver leaves at their reset value:
++ * +0x6 memory window timing (bits 0-5 wait clocks, bits 6-7 clock factor),
++ * +0x8 window control (bit 3 depends on the window attributes), +0xa I/O timing.
++ * For measurements on the real machine; no driver uses them yet.
++ */
++#define PB_TREX_PA	0x50f1c000
++
++static int
++pb1400_sysctl_trexreg(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	volatile uint8_t *r = (volatile uint8_t *)(PB_TREX_PA + rnode->sysctl_num - 1000);
++	int v, error;
++
++	v = *r;
++	__asm volatile("eieio");
++	node.sysctl_data = &v;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL)
++		return error;
++	if (v < 0 || v > 0xff)
++		return EINVAL;
++	*r = v;
++	__asm volatile("eieio; sync");
++	return 0;
++}
++
++SYSCTL_SETUP(sysctl_pb1400_trexreg, "pb1400 TREX timing registers")
++{
++	static const int regs[] = { 0x6, 0x8, 0xa };
++	const struct sysctlnode *tn;
++	char name[16];
++	int s, i;
++
++	if (sysctl_createv(clog, 0, NULL, &tn, CTLFLAG_PERMANENT,
++	    CTLTYPE_NODE, "trex", SYSCTL_DESCR("TREX socket registers (raw)"),
++	    NULL, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL) != 0)
++		return;
++	for (s = 0; s < 2; s++)
++		for (i = 0; i < 3; i++) {
++			snprintf(name, sizeof(name), "s%d_r%02x", s, regs[i]);
++			sysctl_createv(clog, 0, &tn, NULL,
++			    CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++			    CTLTYPE_INT, name, NULL,
++			    pb1400_sysctl_trexreg, 0, NULL, 0,
++			    1000 + 0x10 * s + regs[i], CTL_EOL);
++		}
++}
++
++/*
++ * machdep.iotime (read-only string): bus cycle measurement.  Reads/writes
++ * harmless registers 2000 times each with interrupts blocked and reports
++ * ns per access (timebase, loop overhead from a cached RAM variable
++ * subtracted).  Writes only store the value just read (or 0 to the VIA IER,
++ * which changes nothing).  machdep.pbxregs: PBX registers 0x00-0x1c.
++ */
++#define PB_IOT_N	2000
++
++static volatile uint32_t pb_iot_ram;
++
++static inline uint32_t
++pb_tbl(void)
++{
++	uint32_t t;
++
++	__asm volatile("mftb %0" : "=r"(t));
++	return t;
++}
++
++static uint32_t
++pb_iot_r8(volatile uint8_t *p)
++{
++	uint32_t t0, t1;
++	int i;
++
++	__asm volatile("sync");
++	t0 = pb_tbl();
++	for (i = 0; i < PB_IOT_N; i++)
++		(void)*p;
++	__asm volatile("sync");
++	t1 = pb_tbl();
++	return t1 - t0;
++}
++
++static uint32_t
++pb_iot_r16(volatile uint16_t *p)
++{
++	uint32_t t0, t1;
++	int i;
++
++	__asm volatile("sync");
++	t0 = pb_tbl();
++	for (i = 0; i < PB_IOT_N; i++)
++		(void)*p;
++	__asm volatile("sync");
++	t1 = pb_tbl();
++	return t1 - t0;
++}
++
++static uint32_t
++pb_iot_r32(volatile uint32_t *p)
++{
++	uint32_t t0, t1;
++	int i;
++
++	__asm volatile("sync");
++	t0 = pb_tbl();
++	for (i = 0; i < PB_IOT_N; i++)
++		(void)*p;
++	__asm volatile("sync");
++	t1 = pb_tbl();
++	return t1 - t0;
++}
++
++static uint32_t
++pb_iot_w8(volatile uint8_t *p, uint8_t v)
++{
++	uint32_t t0, t1;
++	int i;
++
++	__asm volatile("sync");
++	t0 = pb_tbl();
++	for (i = 0; i < PB_IOT_N; i++)
++		*p = v;
++	__asm volatile("sync");
++	t1 = pb_tbl();
++	return t1 - t0;
++}
++
++static uint32_t
++pb_iot_w16(volatile uint16_t *p, uint16_t v)
++{
++	uint32_t t0, t1;
++	int i;
++
++	__asm volatile("sync");
++	t0 = pb_tbl();
++	for (i = 0; i < PB_IOT_N; i++)
++		*p = v;
++	__asm volatile("sync");
++	t1 = pb_tbl();
++	return t1 - t0;
++}
++
++/* ticks for PB_IOT_N accesses -> ns per access minus the loop overhead */
++static int
++pb_iot_ns(uint32_t ticks, uint32_t base)
++{
++	extern uint32_t ticks_per_sec;
++	uint64_t d = ticks > base ? ticks - base : 0;
++
++	return (int)(d * 1000000000ULL / ticks_per_sec / PB_IOT_N);
++}
++
++static char pb_iot_buf[512];
++
++static int
++pb1400_sysctl_iotime(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	volatile uint8_t *via_ier = (volatile uint8_t *)(PB_IO_BASE + PB_VIA_REG(14));
++	volatile uint16_t *ata_tim = (volatile uint16_t *)0x50f1a040;
++	volatile uint8_t *trex_st = (volatile uint8_t *)(0x50f1c000 + 0x10 + 0x05);
++	volatile uint8_t *trex_a = (volatile uint8_t *)(0x50f1c000 + 0x10 + 0x0a);
++	volatile uint8_t *sccctl = (volatile uint8_t *)0x50f96000;
++	volatile uint32_t *pbx0 = (volatile uint32_t *)0x50f80000;
++	uint32_t b8, b16, b32, r_ram, w_ram;
++	uint32_t r_via, w_via, r_ata, w_ata, r_trex, w_trex, r_scc, r_pbx;
++	uint16_t tim;
++	uint8_t ta;
++	int s;
++
++	s = splhigh();
++	b8 = pb_iot_r8((volatile uint8_t *)&pb_iot_ram);
++	b16 = pb_iot_r16((volatile uint16_t *)&pb_iot_ram);
++	b32 = pb_iot_r32(&pb_iot_ram);
++	r_ram = b32;
++	w_ram = pb_iot_w8((volatile uint8_t *)&pb_iot_ram, 1);
++	r_via = pb_iot_r8(via_ier);
++	w_via = pb_iot_w8(via_ier, 0x00);	/* bit 7 = 0, mask 0: no change */
++	r_ata = pb_iot_r16(ata_tim);
++	tim = *ata_tim;
++	w_ata = pb_iot_w16(ata_tim, tim);
++	r_trex = pb_iot_r8(trex_st);
++	ta = *trex_a;
++	w_trex = pb_iot_w8(trex_a, ta);
++	r_scc = pb_iot_r8(sccctl);
++	r_pbx = pb_iot_r32(pbx0);
++	splx(s);
++
++	snprintf(pb_iot_buf, sizeof(pb_iot_buf),
++	    "ns/access (n=%d, loop overhead subtracted; raw ticks ram r8 %u r16 %u r32 %u w8 %u): "
++	    "via1 r8 %d w8 %d; ata-timing(0x%04x) r16 %d w16 %d; "
++	    "trex r8 %d w8 %d; whitney-96000 r8 %d; pbx r32 %d",
++	    PB_IOT_N, b8, b16, r_ram, w_ram,
++	    pb_iot_ns(r_via, b8), pb_iot_ns(w_via, w_ram),
++	    tim, pb_iot_ns(r_ata, b16), pb_iot_ns(w_ata, w_ram),
++	    pb_iot_ns(r_trex, b8), pb_iot_ns(w_trex, w_ram),
++	    pb_iot_ns(r_scc, b8), pb_iot_ns(r_pbx, b32));
++	node.sysctl_data = pb_iot_buf;
++	node.sysctl_size = strlen(pb_iot_buf) + 1;
++	return sysctl_lookup(SYSCTLFN_CALL(&node));
++}
++
++static char pb_pbx_buf[128];
++
++static int
++pb1400_sysctl_pbxregs(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	volatile uint32_t *r = (volatile uint32_t *)0x50f80000;
++	uint32_t v[8];
++	int i;
++
++	for (i = 0; i < 8; i++) {
++		v[i] = r[i];
++		__asm volatile("eieio");
++	}
++	snprintf(pb_pbx_buf, sizeof(pb_pbx_buf),
++	    "00:%08x 04:%08x 08:%08x 0c:%08x 10:%08x 14:%08x 18:%08x 1c:%08x",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
++	node.sysctl_data = pb_pbx_buf;
++	node.sysctl_size = strlen(pb_pbx_buf) + 1;
++	return sysctl_lookup(SYSCTLFN_CALL(&node));
++}
++
++SYSCTL_SETUP(sysctl_pb1400_iotime, "pb1400 bus cycle measurement")
++{
++	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
++	    CTLTYPE_STRING, "iotime", SYSCTL_DESCR("Bus cycle times (measured on read)"),
++	    pb1400_sysctl_iotime, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
++	sysctl_createv(clog, 0, NULL, NULL, CTLFLAG_PERMANENT,
++	    CTLTYPE_STRING, "pbxregs", SYSCTL_DESCR("PBX registers 0x00-0x1c"),
++	    pb1400_sysctl_pbxregs, 0, NULL, 0, CTL_MACHDEP, CTL_CREATE, CTL_EOL);
 +}
 +
 +void

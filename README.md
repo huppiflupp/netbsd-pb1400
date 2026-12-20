@@ -28,7 +28,7 @@ blocks, so Mac OS stays installed next to NetBSD.
 | PC Card controller TREX, 2 sockets (`trex`) | works: 3Com 3C574-TX (`ep`), CompactFlash cards (`wdc`) |
 | Sound output (Singer/EASC, 22 kHz stereo) (`pbaudio`) | works (playback only) |
 | X11 (Xorg wsfb) | runs, slowly; 48 MB RAM is tight |
-| Serial port (SCC 85C30, `zstty`) | driver attaches, works in the emulator; **no output on the real machine yet** |
+| Serial port (SCC 85C30, `zstty`) | driver attaches, works in the emulator; power-up path from the ROM done, **no output on the real machine yet** (cable suspected) |
 | SCSI (NCR 53C80, `pbsbc`) | attaches; untested with devices on real hardware |
 | Floppy (82078), battery/charging, sleep, brightness, IrDA, sound input, video-out card | not supported |
 
