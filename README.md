@@ -27,7 +27,7 @@ blocks, so Mac OS stays installed next to NetBSD.
 | Expansion bay IDE (ATAPI CD-ROM) | works; an empty or silent bay is detected and skipped |
 | PC Card controller TREX, 2 sockets (`trex`) | works: 3Com 3C574-TX (`ep`), CompactFlash cards (`wdc`); card drivers can also be loadable modules (`if_ne_pcmcia`, `if_ep_pcmcia`, tested in the emulator) |
 | Battery / AC adapter via PMU (`pbpmu`, envsys) | `envstat` shows AC adapter, battery present, charging; charge/current/voltage untested (no battery) |
-| Backlight via PMU (`hw.pbpmu_brightness`, wsdisplay brightness/backlight) | command accepted by the PMU, visible effect not yet checked |
+| Backlight via PMU (`hw.pbpmu_brightness`, wsdisplay brightness/backlight) | works on the real machine; the PMU level is inverted (1 = brightest, ~104 = off, measured with a camera), wsdisplay maps 1..255 onto it. The two display keys are hardware-only and send no PMU events |
 | CPU idle (`machdep.idle_mode`) | DOZE (default) and NAP work: CPU asleep 96–98 % of idle time |
 | Sound output (Singer/EASC, 22 kHz stereo) (`pbaudio`) | works (playback only) |
 | X11 (Xorg wsfb) | runs, slowly; 48 MB RAM is tight. A System 7 style desktop (window manager, file manager, editor) is in [desktop/](desktop/) |

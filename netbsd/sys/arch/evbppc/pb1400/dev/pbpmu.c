@@ -362,8 +362,9 @@ pbpmu_sysctl_battery(SYSCTLFN_ARGS)
 }
 
 /*
- * hw.pbpmu_brightness: backlight via PMU command 0x41 (one data byte, Mac OS
- * sends 0x7f at startup).  Reads return the last value written (-1 = unknown).
+ * hw.pbpmu_brightness: backlight via PMU command 0x41 (one data byte).  The
+ * level is inverted: 1 brightest, from about 100 on the light is off (0x7f).
+ * Reads return the last value written (-1 = unknown).
  */
 static int pbpmu_brightness = -1;
 static int pbpmu_backlight = 1;
@@ -1001,6 +1002,25 @@ pbpmu_intr(void *arg)
 
 	if (resp[1] & PMU_INT_ADB)
 		pbpmu_adb_handler(sc, len - 1, &resp[1]);
+	else {
+		/*
+		 * Other PMU events (brightness/volume buttons, PC Card,
+		 * environment): not handled yet, log the first ones so the
+		 * buttons of the real machine can be identified.
+		 */
+		static int pbpmu_events_logged;
+		char buf[3 * 16 + 1];
+		int i, n = 0;
+
+		if (pbpmu_events_logged < 64) {
+			pbpmu_events_logged++;
+			for (i = 1; i < len && i < 16; i++)
+				n += snprintf(buf + n, sizeof(buf) - n, " %02x",
+				    resp[i]);
+			printf("%s: PMU event, %d bytes:%s\n",
+			    device_xname(sc->sc_dev), len - 1, buf);
+		}
+	}
 
 	return 1;
 }

@@ -237,14 +237,36 @@ ecscfb_set_mapreg(void *v, int idx, int r, int g, int b)
 }
 
 /*
- * wsdisplay brightness (0-255) and backlight (0/1) through the PMU.  The PMU
- * level has 7 bits; pbpmu may attach after ecscfb, then the calls return ENODEV.
+ * wsdisplay brightness (0-255) and backlight (0/1) through the PMU backlight
+ * command 0x41.  Its 7-bit level runs the other way round: measured on a
+ * PowerBook 1400cs with a camera, 1 is the brightest, the light fades from
+ * about 60 on and is off from about 100; 0 is dim again.  So 1-255 maps to
+ * 96-1 and "off" (backlight 0 or brightness 0) sends 127.  The power control
+ * bit for the backlight (pbpmu_set_backlight) is not used: unverified here.
+ * pbpmu may attach after ecscfb, then the calls return ENODEV.
  */
+#define ECSCFB_PMU_OFF		127
+#define ECSCFB_PMU_DIM		96
+#define ECSCFB_PMU_BRIGHT	1
+
+static int ecscfb_level = 255;		/* wsdisplay brightness */
+static int ecscfb_light = 1;		/* wsdisplay backlight */
+
+static int
+ecscfb_pmu_level(int val)
+{
+
+	if (val <= 0)
+		return ECSCFB_PMU_OFF;
+	return ECSCFB_PMU_DIM -
+	    (val - 1) * (ECSCFB_PMU_DIM - ECSCFB_PMU_BRIGHT) / 254;
+}
+
 static int
 ecscfb_get_brightness(void *cookie, int *val)
 {
 
-	*val = pbpmu_get_brightness() * 255 / 127;
+	*val = ecscfb_level;
 	return 0;
 }
 
@@ -256,23 +278,24 @@ ecscfb_set_brightness(void *cookie, int val)
 		val = 0;
 	if (val > 255)
 		val = 255;
-	return pbpmu_set_brightness((val * 127 + 127) / 255);
+	ecscfb_level = val;
+	if (!ecscfb_light)
+		return 0;
+	return pbpmu_set_brightness(ecscfb_pmu_level(val));
 }
 
 static int
 ecscfb_upd_brightness(void *cookie, int delta)
 {
-	int val;
 
-	ecscfb_get_brightness(cookie, &val);
-	return ecscfb_set_brightness(cookie, val + delta);
+	return ecscfb_set_brightness(cookie, ecscfb_level + delta);
 }
 
 static int
 ecscfb_get_backlight(void *cookie, int *val)
 {
 
-	*val = pbpmu_get_backlight();
+	*val = ecscfb_light;
 	return 0;
 }
 
@@ -280,7 +303,9 @@ static int
 ecscfb_set_backlight(void *cookie, int val)
 {
 
-	return pbpmu_set_backlight(val);
+	ecscfb_light = val != 0;
+	return pbpmu_set_brightness(ecscfb_light ?
+	    ecscfb_pmu_level(ecscfb_level) : ECSCFB_PMU_OFF);
 }
 
 static struct genfb_parameter_callback ecscfb_brightness_cb = {

@@ -27,6 +27,11 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#ifdef __NetBSD__
+#include <dev/wscons/wsconsio.h>
+#endif
 
 #include "tasten.h"
 
@@ -156,7 +161,8 @@ typedef struct Client {
 } Client;
 
 enum { A_NONE, A_EXEC, A_ABOUT, A_NEWTERM, A_CLOSE, A_REBOOT, A_HALT,
-	A_QUIT, A_SEP, A_ACTIVATE, A_FINDER, A_ZOOM, A_NEXT, A_KEYS, A_APPLEMENU, A_BEFEHL };
+	A_QUIT, A_SEP, A_ACTIVATE, A_FINDER, A_ZOOM, A_NEXT, A_KEYS, A_APPLEMENU, A_BEFEHL,
+	A_HELLER, A_DUNKLER, A_HELLIGKEIT, A_HARDWARE };
 
 typedef struct {
 	char *label;		/* Latin-1 */
@@ -214,6 +220,10 @@ static const Aktion aktionen[] = {
 	{ "ausschalten", A_HALT, "Ausschalten" },
 	{ "abmelden", A_QUIT, "Abmelden" },
 	{ "befehl", A_BEFEHL, "Befehl" },
+	{ "heller", A_HELLER, "Bildschirm heller" },
+	{ "dunkler", A_DUNKLER, "Bildschirm dunkler" },
+	{ "helligkeit", A_HELLIGKEIT, "Helligkeit einstellen" },
+	{ "hardware", A_HARDWARE, "Hardware anzeigen" },
 	{ NULL, 0, NULL }
 };
 static Binding keys[TASTEN_MAX];
@@ -221,7 +231,11 @@ static int nkeys;
 static int grab_server = 1;	/* PBWM_KEIN_GRAB=1 switches it off (tests with xdotool) */
 
 /* configuration */
-static char *cfg_term = "xterm";
+static char *cfg_term = "pbterm";
+/* fonts loaded and kept once pbwm is idle, so xterm finds them in the server
+   (first xterm 4.9 -> 1.9 s, later ones 2.9 -> 1.9 s on the PowerBook) */
+static char *cfg_preload = "-misc-fixed-medium-r-semicondensed--13-*-*-*-*-*-iso10646-1,"
+    "-misc-fixed-bold-r-semicondensed--13-*-*-*-*-*-iso10646-1";
 static char *cfg_disk = "pbfinder /";
 static char *cfg_finder = "pbfinder";
 static char *cfg_trash = "mkdir -p $HOME/.Papierkorb && pbfinder $HOME/.Papierkorb";
@@ -382,7 +396,8 @@ readconfig(void)
 	static const struct { const char *k; int a; } d[] = {
 		{ "Strg+Alt+T", A_NEWTERM }, { "Strg+Alt+F", A_FINDER }, { "Strg+Alt+W", A_CLOSE },
 		{ "Strg+Alt+M", A_ZOOM }, { "Alt+Tab", A_NEXT }, { "Alt+F1", A_APPLEMENU },
-		{ "Strg+Alt+K", A_KEYS }, { NULL, 0 }
+		{ "Strg+Alt+K", A_KEYS }, { "Strg+Alt+Hoch", A_HELLER }, { "Strg+Alt+Runter", A_DUNKLER },
+		{ NULL, 0 }
 	};
 	int di;
 
@@ -423,6 +438,8 @@ readconfig(void)
 			val = strdup(trim(eq + 1));
 			if (!strcmp(key, "terminal"))
 				cfg_term = val;
+			else if (!strcmp(key, "vorladen"))
+				cfg_preload = val;
 			else if (!strcmp(key, "platte"))
 				cfg_disk = val;
 			else if (!strcmp(key, "finder"))
@@ -446,7 +463,7 @@ readconfig(void)
 		cfg_apple[1].label = latin1("Texteditor");
 		cfg_apple[1].cmd = "pbedit";
 		cfg_apple[2].label = latin1("Terminal");
-		cfg_apple[2].cmd = "xterm";
+		cfg_apple[2].cmd = "pbterm";
 		cfg_apple[3].label = latin1("Uhr");
 		cfg_apple[3].cmd = "xclock";
 		cfg_apple[4].label = latin1("Rechner");
@@ -490,6 +507,7 @@ build_menus(void)
 	m = addmenu(NULL);
 	additem(m, "Über diesen Computer ...", A_ABOUT, NULL);
 	additem(m, "Tastenkürzel ...", A_KEYS, NULL);
+	additem(m, "Helligkeit ...", A_HELLIGKEIT, NULL);
 	additem(m, NULL, A_SEP, NULL);
 	for (i = 0; i < cfg_napple; i++) {
 		if (!cfg_apple[i].label) {
@@ -1190,12 +1208,27 @@ static void handle_expose(XEvent *);
 static int
 alert(const char **lines, const char *b0, const char *b1)
 {
-	int W = 340, H, n, i, bw = 86, bh = 20, x1, x0, res = -1;
+	int W = 340, H, n, i, bw = 86, bh = 20, x1, x0, res = -1, col = 0;
 	XEvent ev;
 
-	for (n = 0; lines[n]; n++)
-		if (tw(font, lines[n]) + 90 + (strchr(lines[n], '\t') ? 110 : 0) > W)
-			W = tw(font, lines[n]) + 90 + (strchr(lines[n], '\t') ? 110 : 0);
+	/* a tab splits a line into two columns; the second starts after the widest first one */
+	for (n = 0; lines[n]; n++) {
+		const char *t = strchr(lines[n], '\t');
+		if (t) {
+			char a[128];
+			snprintf(a, sizeof a, "%.*s", (int)(t - lines[n]), lines[n]);
+			if (tw(font, a) + 16 > col)
+				col = tw(font, a) + 16;
+		}
+	}
+	for (n = 0; lines[n]; n++) {
+		const char *t = strchr(lines[n], '\t');
+		int lw = t ? col + tw(font, t + 1) : tw(font, lines[n]);
+		if (lw + 100 > W)
+			W = lw + 100;
+	}
+	if (W > sw - 20)
+		W = sw - 20;
 	H = 40 + n * 16 + 50;
 	if (H < 110) H = 110;
 	XMoveResizeWindow(dpy, dialog, (sw - W) / 2, sh / 4, W, H);
@@ -1225,7 +1258,7 @@ alert(const char **lines, const char *b0, const char *b1)
 					char a[128];
 					snprintf(a, sizeof a, "%.*s", (int)(t - lines[i]), lines[i]);
 					text(dialog, font, 74, 38 + i * 16, a, c_black);
-					text(dialog, font, 74 + 110, 38 + i * 16, t + 1, c_black);
+					text(dialog, font, 74 + col, 38 + i * 16, t + 1, c_black);
 				} else
 					text(dialog, font, 74, 38 + i * 16, lines[i], c_black);
 			}
@@ -1420,6 +1453,9 @@ draw_about(void)
 	}
 	snprintf(b, sizeof b, "Fenstermanager pbwm");
 	text(aboutwin, smallfont, lx, about_h - 10, b, c_gray);
+	/* button "Hardware ..." */
+	roundrect(aboutwin, about_w - 112, about_h - 30, 96, 20, 6, 1);
+	text(aboutwin, font, about_w - 112 + (96 - tw(font, "Hardware ...")) / 2, about_h - 15, "Hardware ...", c_black);
 }
 
 static void
@@ -1453,8 +1489,271 @@ about(void)
 	wa.map_state = IsUnmapped;
 	manage(aboutwin, &wa);
 	/* manage() sets its own event mask on the client window */
-	XSelectInput(dpy, aboutwin, ExposureMask | PropertyChangeMask | StructureNotifyMask);
+	XSelectInput(dpy, aboutwin, ExposureMask | PropertyChangeMask | StructureNotifyMask | ButtonPressMask);
 	draw_about();	/* the first Expose came before the mask was set */
+}
+
+/* ---------- brightness (wsdisplay through wsconsctl) and hardware list ---------- */
+
+static Window osdwin;
+static long osd_until;
+
+/*
+ * wsdisplay brightness 0-255.  On NetBSD straight through the ioctl on the
+ * console (what wsconsctl -d does, but without starting two processes per key
+ * press: that took seconds on the PowerBook); elsewhere wsconsctl as fallback.
+ */
+static int
+hell_ioctl(int set, int *v)
+{
+#ifdef __NetBSD__
+	static int fd = -2;
+	struct wsdisplay_param dp;
+
+	if (fd == -2)
+		fd = open("/dev/ttyE0", O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	memset(&dp, 0, sizeof dp);
+	dp.param = WSDISPLAYIO_PARAM_BRIGHTNESS;
+	if (set) {
+		dp.curval = *v;
+		return ioctl(fd, WSDISPLAYIO_SETPARAM, &dp);
+	}
+	if (ioctl(fd, WSDISPLAYIO_GETPARAM, &dp) < 0)
+		return -1;
+	*v = dp.curval;
+	return 0;
+#else
+	(void)set;
+	(void)v;
+	return -1;
+#endif
+}
+
+/* current brightness 0-255, -1 if it cannot be read */
+static int
+hell_get(void)
+{
+	FILE *f;
+	int v = -1;
+
+	if (hell_ioctl(0, &v) == 0)
+		return v;
+	if ((f = popen("PATH=/sbin:/usr/sbin:$PATH wsconsctl -d -n brightness 2>/dev/null", "r"))) {
+		if (fscanf(f, "%d", &v) != 1)
+			v = -1;
+		pclose(f);
+	}
+	return v;
+}
+
+static void
+hell_set(int v)
+{
+	char cmd[128];
+
+	if (v < 0) v = 0;
+	if (v > 255) v = 255;
+	if (hell_ioctl(1, &v) == 0)
+		return;
+	snprintf(cmd, sizeof cmd, "PATH=/sbin:/usr/sbin:$PATH wsconsctl -d -w brightness=%d >/dev/null 2>&1", v);
+	if (system(cmd) != 0)
+		fprintf(stderr, "pbwm: Helligkeit setzen fehlgeschlagen (%s)\n", cmd);
+}
+
+/* sun pictogram: circle of diameter r with 8 rays */
+static void
+draw_sun(Drawable d, int cx, int cy, int r, unsigned long c)
+{
+	static const int ux[8] = { 0, 71, 100, 71, 0, -71, -100, -71 }, uy[8] = { -100, -71, 0, 71, 100, 71, 0, -71 };
+	int k, r0 = r / 2 + 2 + r / 10, r1 = r0 + r / 4 + 1;
+
+	fg(c);
+	XSetLineAttributes(dpy, gc, r > 16 ? 2 : 1, LineSolid, CapRound, JoinRound);
+	XDrawArc(dpy, d, gc, cx - r / 2, cy - r / 2, r, r, 0, 360 * 64);
+	for (k = 0; k < 8; k++)
+		XDrawLine(dpy, d, gc, cx + ux[k] * r0 / 100, cy + uy[k] * r0 / 100, cx + ux[k] * r1 / 100,
+		    cy + uy[k] * r1 / 100);
+	XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+/* on-screen display like Mac OS: sun and 16 segments, hides after 1.5 s */
+static void
+osd_show(int v)
+{
+	int W = 160, H = 150, k, seg = 16, sx, n = (v * seg + 254) / 255;
+
+	if (!osdwin) {
+		XSetWindowAttributes sa;
+		sa.override_redirect = True;
+		sa.background_pixel = c_white;
+		osdwin = XCreateWindow(dpy, root, (sw - W) / 2, sh * 3 / 5 - H / 2, W, H, 0, CopyFromParent,
+		    InputOutput, CopyFromParent, CWOverrideRedirect | CWBackPixel, &sa);
+	}
+	XMapRaised(dpy, osdwin);
+	fillr(osdwin, 0, 0, W, H, c_white);
+	roundrect(osdwin, 0, 0, W, H, 14, 2);
+	draw_sun(osdwin, W / 2, 56, 36, c_black);
+	sx = (W - seg * 8) / 2;
+	for (k = 0; k < seg; k++) {
+		if (k < n)
+			fillr(osdwin, sx + k * 8, 112, 6, 14, c_black);
+		else
+			rectr(osdwin, sx + k * 8, 112, 6, 14, c_gray);
+	}
+	XFlush(dpy);
+	osd_until = now_ms() + 1500;
+}
+
+static void
+osd_check(void)
+{
+	if (osd_until && now_ms() >= osd_until) {
+		XUnmapWindow(dpy, osdwin);
+		osd_until = 0;
+	}
+}
+
+static void
+hell_step(int d)
+{
+	int v = hell_get();
+
+	if (v < 0)
+		return;
+	v += d * 16;
+	if (v > 255) v = 255;
+	if (v < 16) v = 16;	/* the keys never switch the light off */
+	hell_set(v);
+	osd_show(v);
+}
+
+/* control panel "Helligkeit": slider, live, OK keeps, Abbrechen/Esc restores */
+static void
+helligkeit(void)
+{
+	int old = hell_get(), v = old, W = 320, H = 130, res = -1, drag = 0;
+	int tx = 60, tw_ = 200, ty = 52, bw = 86, bh = 20, x1 = W - 20 - bw, x0 = x1 - 24 - bw;
+	Window w;
+	XSetWindowAttributes sa;
+	XEvent ev;
+
+	if (old < 0) {
+		const char *l[] = { latin1("Die Helligkeit lässt sich hier nicht einstellen."),
+			"(wsconsctl -d brightness, nur als root)", NULL };
+		alert(l, NULL, "OK");
+		return;
+	}
+	sa.override_redirect = True;
+	sa.background_pixel = c_white;
+	sa.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | KeyPressMask;
+	w = XCreateWindow(dpy, root, (sw - W) / 2, sh / 4, W, H, 0, CopyFromParent, InputOutput, CopyFromParent,
+	    CWOverrideRedirect | CWBackPixel | CWEventMask, &sa);
+	XMapRaised(dpy, w);
+	XGrabPointer(dpy, w, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask, GrabModeAsync,
+	    GrabModeAsync, None, cur_arrow, CurrentTime);
+	XGrabKeyboard(dpy, w, False, GrabModeAsync, GrabModeAsync, CurrentTime);
+	while (res < 0) {
+		int kx = tx + v * (tw_ - 12) / 255;
+		XNextEvent(dpy, &ev);
+		if (ev.type == Expose && ev.xexpose.window != w) {
+			handle_expose(&ev);
+			continue;
+		}
+		if (ev.type == ButtonPress && ev.xbutton.y >= ty - 12 && ev.xbutton.y < ty + 16 &&
+		    ev.xbutton.x >= tx - 6 && ev.xbutton.x < tx + tw_ + 6)
+			drag = 1;
+		if ((ev.type == ButtonPress && drag) || (ev.type == MotionNotify && drag)) {
+			int x = ev.type == ButtonPress ? ev.xbutton.x : ev.xmotion.x, nv;
+			while (ev.type == MotionNotify && XCheckTypedWindowEvent(dpy, w, MotionNotify, &ev))
+				x = ev.xmotion.x;
+			nv = (x - tx - 6) * 255 / (tw_ - 12);
+			if (nv < 16) nv = 16;
+			if (nv > 255) nv = 255;
+			if (nv != v) {
+				v = nv;
+				hell_set(v);
+			}
+		} else if (ev.type == ButtonRelease) {
+			int x = ev.xbutton.x, y = ev.xbutton.y;
+			if (!drag && y >= H - 20 - bh && y < H - 20) {
+				if (x >= x1 && x < x1 + bw)
+					res = 1;
+				else if (x >= x0 && x < x0 + bw)
+					res = 0;
+			}
+			drag = 0;
+		} else if (ev.type == KeyPress) {
+			KeySym k = XLookupKeysym(&ev.xkey, 0);
+			if (k == XK_Return || k == XK_KP_Enter)
+				res = 1;
+			else if (k == XK_Escape)
+				res = 0;
+			else if (k == XK_Left || k == XK_Right || k == XK_Up || k == XK_Down) {
+				v += (k == XK_Right || k == XK_Up) ? 16 : -16;
+				if (v < 16) v = 16;
+				if (v > 255) v = 255;
+				hell_set(v);
+			}
+		}
+		/* draw */
+		kx = tx + v * (tw_ - 12) / 255;
+		fillr(w, 0, 0, W, H, c_white);
+		rectr(w, 0, 0, W, H, c_black);
+		fg(c_black);
+		XSetLineAttributes(dpy, gc, 2, LineSolid, CapButt, JoinMiter);
+		XDrawRectangle(dpy, w, gc, 4, 4, W - 9, H - 9);
+		XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+		text(w, font, 20, 26, "Helligkeit", c_black);
+		draw_sun(w, tx - 24, ty + 2, 8, c_black);
+		draw_sun(w, tx + tw_ + 26, ty + 2, 16, c_black);
+		fillr(w, tx, ty - 1, tw_, 5, c_gray);
+		rectr(w, tx, ty - 1, tw_, 5, c_black);
+		fillr(w, tx, ty, kx - tx + 6, 3, c_black);
+		/* knob: small pointer box like the System 7 control panels */
+		fillr(w, kx, ty - 9, 12, 20, c_white);
+		rectr(w, kx, ty - 9, 12, 20, c_black);
+		XDrawLine(dpy, w, gc, kx + 3, ty - 4, kx + 8, ty - 4);
+		XDrawLine(dpy, w, gc, kx + 3, ty + 1, kx + 8, ty + 1);
+		XDrawLine(dpy, w, gc, kx + 3, ty + 6, kx + 8, ty + 6);
+		roundrect(w, x1 - 4, H - 20 - bh - 4, bw + 8, bh + 8, 8, 3);
+		roundrect(w, x1, H - 20 - bh, bw, bh, 6, 1);
+		text(w, font, x1 + (bw - tw(font, "OK")) / 2, H - 20 - 6, "OK", c_black);
+		roundrect(w, x0, H - 20 - bh, bw, bh, 6, 1);
+		text(w, font, x0 + (bw - tw(font, "Abbrechen")) / 2, H - 20 - 6, "Abbrechen", c_black);
+		XFlush(dpy);
+	}
+	if (res == 0 && v != old)
+		hell_set(old);
+	XUngrabKeyboard(dpy, CurrentTime);
+	XUngrabPointer(dpy, CurrentTime);
+	XDestroyWindow(dpy, w);
+}
+
+/* list from the helper script pbwm-hardware ("label<TAB>value" lines) */
+static void
+hardware(void)
+{
+	const char *l[32];
+	char line[256];
+	int n = 0;
+	FILE *f = popen("PATH=/usr/local/bin:/sbin:/usr/sbin:$PATH pbwm-hardware 2>/dev/null", "r");
+
+	l[n++] = latin1("Hardware dieses Computers:");
+	l[n++] = "";
+	if (f) {
+		while (n < 31 && fgets(line, sizeof line, f)) {
+			line[strcspn(line, "\n")] = 0;
+			if (line[0])
+				l[n++] = latin1(line);
+		}
+		pclose(f);
+	}
+	if (n == 2)
+		l[n++] = latin1("(pbwm-hardware nicht gefunden)");
+	l[n] = NULL;
+	alert(l, NULL, "OK");
 }
 
 static void
@@ -1487,6 +1786,18 @@ do_item(Item *it)
 		break;
 	case A_ABOUT:
 		about();
+		break;
+	case A_HELLER:
+		hell_step(1);
+		break;
+	case A_DUNKLER:
+		hell_step(-1);
+		break;
+	case A_HELLIGKEIT:
+		helligkeit();
+		break;
+	case A_HARDWARE:
+		hardware();
 		break;
 	case A_CLOSE:
 		close_client(active);
@@ -1756,6 +2067,11 @@ button_press(XButtonEvent *e)
 	Client *c;
 	int i;
 
+	if (aboutwin && e->window == aboutwin) {	/* button "Hardware ..." */
+		if (e->x >= about_w - 112 && e->x < about_w - 16 && e->y >= about_h - 30 && e->y < about_h - 10)
+			hardware();
+		return;
+	}
 	if (open_menu >= 0) {
 		XEvent ev;
 		ev.xbutton = *e;
@@ -1870,6 +2186,15 @@ loadfont(const char **names)
 	return XLoadQueryFont(dpy, "fixed");
 }
 
+/* PBWM_ZEITEN=1: start-up timing on stderr */
+static long zeit0;
+static void
+zeit(const char *was)
+{
+	if (zeit0)
+		fprintf(stderr, "pbwm: %5ld ms %s\n", now_ms() - zeit0, was);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1893,10 +2218,20 @@ main(int argc, char **argv)
 
 	(void)argc;
 	(void)argv;
+	if (getenv("PBWM_ZEITEN"))
+		zeit0 = now_ms();
 	if (!(dpy = XOpenDisplay(NULL))) {
-		fprintf(stderr, "pbwm: kann X nicht öffnen\n");
+		/* started on the console: bring up X first (pbwm-start runs pbwm inside it) */
+		if (!getenv("DISPLAY") && !getenv("PBWM_START")) {
+			setenv("PBWM_START", "1", 1);
+			execlp("pbwm-start", "pbwm-start", (char *)NULL);
+			execl("/usr/local/bin/pbwm-start", "pbwm-start", (char *)NULL);
+		}
+		fprintf(stderr, "pbwm: kein X-Server erreichbar (DISPLAY=%s).\n"
+		    "Die Oberfläche startet mit: pbwm-start\n", getenv("DISPLAY") ? getenv("DISPLAY") : "");
 		return 1;
 	}
+	zeit("XOpenDisplay");
 	scr = DefaultScreen(dpy);
 	root = RootWindow(dpy, scr);
 	sw = DisplayWidth(dpy, scr);
@@ -1917,7 +2252,9 @@ main(int argc, char **argv)
 	sact.sa_flags = SA_RESTART | SA_NOCLDSTOP;
 	sigaction(SIGCHLD, &sact, NULL);
 
+	zeit("bis Konfiguration");
 	readconfig();
+	zeit("Konfiguration");
 	if (getenv("PBWM_KEIN_GRAB"))
 		grab_server = 0;
 	a_protocols = XInternAtom(dpy, "WM_PROTOCOLS", False);
@@ -1928,8 +2265,10 @@ main(int argc, char **argv)
 	c_gray = color("#808080", c_black);
 	c_light = color("#cccccc", c_white);
 	c_orange = color("#f26711", c_black);
+	zeit("Atome, Farben");
 	font = loadfont(fonts);
 	smallfont = loadfont(sfonts);
+	zeit("Schriften");
 	gv.foreground = c_black;
 	gv.graphics_exposures = False;
 	gc = XCreateGC(dpy, root, GCForeground | GCGraphicsExposures, &gv);
@@ -1948,11 +2287,15 @@ main(int argc, char **argv)
 	mkpic(&p_disk, pic_disk);
 	mkpic(&p_trash, pic_trash);
 
+	zeit("Cursor, Bilder");
 	XSetWindowBackgroundPixmap(dpy, root, make_pattern());
 	XClearWindow(dpy, root);
+	zeit("Hintergrund");
 
 	build_menus();
+	zeit("Menues");
 	grab_keys();
+	zeit("Tasten");
 	sa.override_redirect = True;
 	sa.background_pixel = c_white;
 	sa.event_mask = ButtonPressMask | ButtonReleaseMask | ExposureMask;
@@ -1973,6 +2316,7 @@ main(int argc, char **argv)
 	make_icon(&icons[nicons++], cfg_diskname, cfg_disk, &p_disk, sw - 40, MENUBAR_H + 14);
 	make_icon(&icons[nicons++], "Papierkorb", cfg_trash, &p_trash, sw - 40, sh - 60);
 
+	zeit("Fenster, Symbole");
 	/* take over windows that already exist */
 	if (XQueryTree(dpy, root, &dw, &dw, &kids, &nk)) {
 		for (i = 0; i < nk; i++) {
@@ -1991,19 +2335,36 @@ main(int argc, char **argv)
 			XFree(kids);
 	}
 	update_clock(1);
+	XSync(dpy, False);
+	zeit("Uhr, bereit");
 
 	while (running) {
 		XEvent ev;
 		Client *c;
 
+		osd_check();
 		if (!XPending(dpy)) {
 			fd_set fds;
 			struct timeval tv = { 2, 0 };
+			if (osd_until) {
+				tv.tv_sec = 0;
+				tv.tv_usec = 200000;
+			}
 			int fd = ConnectionNumber(dpy);
 
 			FD_ZERO(&fds);
 			FD_SET(fd, &fds);
 			if (select(fd + 1, &fds, NULL, NULL, &tv) == 0) {
+				static int preloaded;
+				if (!preloaded) {	/* first idle moment: load and keep the terminal fonts */
+					char *list = strdup(cfg_preload), *f, *save = NULL;
+					preloaded = 1;
+					for (f = strtok_r(list, ",", &save); f; f = strtok_r(NULL, ",", &save))
+						if (*trim(f))
+							XLoadFont(dpy, trim(f));	/* errors go to xerror */
+					XFlush(dpy);
+					free(list);
+				}
 				update_clock(0);
 				if (aboutwin)
 					draw_about();

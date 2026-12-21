@@ -1,0 +1,90 @@
+--- a/src/rxvtdaemon.C
++++ b/src/rxvtdaemon.C
+@@ -60,6 +60,38 @@
+   return strdup (path);
+ }
+ 
++/* pb1400: read/write everything, short transfers happen on slow machines */
++static bool
++full_read (int fd, void *buf, int len)
++{
++  char *p = (char *)buf;
++  while (len > 0)
++    {
++      ssize_t r = read (fd, p, len);
++      if (r < 0 && errno == EINTR)
++        continue;
++      if (r <= 0)
++        return false;
++      p += r; len -= r;
++    }
++  return true;
++}
++
++static void
++full_write (int fd, const void *buf, int len)
++{
++  const char *p = (const char *)buf;
++  while (len > 0)
++    {
++      ssize_t r = write (fd, p, len);
++      if (r < 0 && errno == EINTR)
++        continue;
++      if (r <= 0)
++        return;
++      p += r; len -= r;
++    }
++}
++
+ void rxvt_connection::send (const char *data, int len)
+ {
+   uint8_t s[2];
+@@ -69,8 +101,11 @@
+ 
+   s[0] = len >> 8; s[1] = len;
+ 
+-  write (fd, s, 2);
+-  write (fd, data, len);
++  char *buf = new char[len + 2];
++  memcpy (buf, s, 2);
++  memcpy (buf + 2, data, len);
++  full_write (fd, buf, len + 2);
++  delete [] buf;
+ }
+ 
+ void rxvt_connection::send (const char *data)
+@@ -83,7 +118,7 @@
+   uint8_t s[2];
+   int l;
+ 
+-  if (read (fd, s, 2) != 2)
++  if (!full_read (fd, s, 2))
+     return false;
+ 
+   l = (s[0] << 8) + s[1];
+@@ -95,7 +130,7 @@
+ 
+   data.reset (new char[l + 1]);
+ 
+-  if (read (fd, data, l) != l)
++  if (!full_read (fd, data, l))
+     return false;
+ 
+   data[l] = 0;
+@@ -109,14 +144,14 @@
+ 
+   s[0] = data >> 24; s[1] = data >> 16; s[2] = data >> 8; s[3] = data;
+ 
+-  write (fd, s, 4);
++  full_write (fd, s, 4);
+ }
+ 
+ bool rxvt_connection::recv (int &data)
+ {
+   uint8_t s[4];
+ 
+-  if (read (fd, s, 4) != 4)
++  if (!full_read (fd, s, 4))
+     return false;
+ 
+   data = (((((s[0] << 8) | s[1]) << 8) | s[2]) << 8) | s[3];

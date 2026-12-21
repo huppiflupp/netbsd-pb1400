@@ -313,6 +313,7 @@ typedef struct {
 	uid_t uid;
 	gid_t gid;
 	int isdir, isexe, islink;
+	int mark;		/* part of a multiple selection */
 } Ent;
 
 typedef struct {
@@ -367,14 +368,18 @@ static int nrows, rows_cap, tree_scroll;
 static char addr[PATH_MAX];
 static int addr_len, addr_cur, addr_focus, addr_all;	/* addr_all: whole text selected */
 
-static int drag_kind, drag_pane, drag_off;	/* 1 pane thumb, 2 tree thumb, 3 splitter */
+static int drag_kind, drag_pane, drag_off;	/* 1 pane thumb, 2 tree thumb, 3 splitter,
+						   4 click on an item, 5 dragging items, 6 selection rectangle */
+static int drag_x0, drag_y0, drag_cx, drag_cy, drag_idx, drag_add;
+static char drop_dest[PATH_MAX];		/* folder under the pointer while dragging items */
+static int drop_x, drop_y, drop_w, drop_h;	/* its outline */
 static int running = 1;
 
 static char *cfg_rootname = "NetBSD HD";
-static char *cfg_term = "xterm";
-static char *cfg_default = "xterm -T %n -e less %s";
+static char *cfg_term = "pbterm";
+static char *cfg_default = "pbterm -T %n -e less %s";
 static char *cfg_text = "pbedit %s";
-static char *cfg_prog = "xterm -T %n -e sh -c '%s; echo; echo Fertig.; read x'";
+static char *cfg_prog = "pbterm -T %n -e sh -c '%s; echo; echo Fertig.; read x'";
 static struct { char *ext; char *cmd; } cfg_open[64];
 static int cfg_nopen;
 static char trashdir[PATH_MAX];
@@ -382,7 +387,7 @@ static char trashdir[PATH_MAX];
 /* actions that can be bound to keys (taste ... = name in ~/.pbfinderrc) */
 enum { A_PFAD, A_SYMBOLE, A_LISTE, A_DETAILS, A_UNSICHTBARE, A_AKTUALISIEREN, A_SCHLIESSEN,
 	A_OEFFNEN, A_HOCH, A_ANDERER, A_ZWEI, A_UMBENENNEN, A_KOPIEREN, A_BEWEGEN, A_NEUER_ORDNER,
-	A_TERMINAL, A_PAPIERKORB, A_INFO };
+	A_TERMINAL, A_PAPIERKORB, A_INFO, A_ALLE };
 static const Aktion aktionen[] = {
 	{ "pfad", A_PFAD, "Pfadleiste" },
 	{ "symbole", A_SYMBOLE, "Symbole" },
@@ -402,6 +407,7 @@ static const Aktion aktionen[] = {
 	{ "terminal", A_TERMINAL, "Terminal hier öffnen" },
 	{ "papierkorb", A_PAPIERKORB, "In den Papierkorb" },
 	{ "info", A_INFO, "Information" },
+	{ "alle", A_ALLE, "Alles auswählen" },
 	{ NULL, 0, NULL }
 };
 static Binding keys[TASTEN_MAX];
@@ -417,7 +423,7 @@ default_keys(void)
 		{ "Strg+Q", A_SCHLIESSEN }, { "Eingabe", A_OEFFNEN }, { "Strg+O", A_OEFFNEN },
 		{ "Rücktaste", A_HOCH }, { "Tab", A_ANDERER }, { "Strg+D", A_ZWEI }, { "F2", A_UMBENENNEN },
 		{ "F5", A_KOPIEREN }, { "F6", A_BEWEGEN }, { "F7", A_NEUER_ORDNER }, { "Strg+N", A_NEUER_ORDNER },
-		{ "F9", A_TERMINAL }, { "Strg+T", A_TERMINAL }, { "Entf", A_PAPIERKORB }, { "Strg+I", A_INFO },
+		{ "F9", A_TERMINAL }, { "Strg+T", A_TERMINAL }, { "Entf", A_PAPIERKORB }, { "Strg+I", A_INFO }, { "Strg+A", A_ALLE },
 		{ NULL, 0 }
 	};
 	int i;
@@ -748,6 +754,55 @@ load_pane(Pane *p, const char *path, const char *select)
 	return 0;
 }
 
+/* ---------- selection ---------- */
+
+/* selected = marked, or the focus item p->sel */
+static int
+is_sel(Pane *p, int i)
+{
+	return i == p->sel || p->e[i].mark;
+}
+
+static int
+nsel(Pane *p)
+{
+	int i, n = 0;
+
+	for (i = 0; i < p->n; i++)
+		n += is_sel(p, i);
+	return n;
+}
+
+static void
+clear_marks(Pane *p)
+{
+	int i;
+
+	for (i = 0; i < p->n; i++)
+		p->e[i].mark = 0;
+}
+
+static void
+select_only(Pane *p, int idx)
+{
+	clear_marks(p);
+	p->sel = idx;
+}
+
+/* focus item, or the first selected one */
+static int
+first_sel(Pane *p)
+{
+	int i;
+
+	if (p->sel >= 0)
+		return p->sel;
+	for (i = 0; i < p->n; i++)
+		if (p->e[i].mark)
+			return i;
+	return -1;
+}
+
 /* ---------- tree ---------- */
 
 static Node *
@@ -1059,7 +1114,7 @@ draw_pane_items(Pane *p, int idx)
 		cols = icon_cols(p);
 		for (i = 0; i < p->n; i++) {
 			Ent *e = &p->e[i];
-			int sel = (i == p->sel), lw;
+			int sel = is_sel(p, i), lw;
 			const char *lab;
 			x = p->lx + 2 + (i % cols) * ICON_CW;
 			y = p->ly + 4 + (i / cols) * ICON_CH - p->scroll;
@@ -1079,7 +1134,7 @@ draw_pane_items(Pane *p, int idx)
 		det_cols(p, &xn, &xs, &xd, &xk, &wn);
 		for (i = 0; i < p->n; i++) {
 			Ent *e = &p->e[i];
-			int sel = (i == p->sel), base;
+			int sel = is_sel(p, i), base;
 			unsigned long tc = sel ? c_white : c_black;
 			y = p->ly + 2 + i * ROW_H - p->scroll;
 			if (y + ROW_H < p->ly || y > p->ly + p->lh)
@@ -1417,8 +1472,10 @@ draw_status(void)
 			if (*c == '.')
 				*c = ',';
 	}
-	if (p->sel >= 0) {
-		Ent *e = &p->e[p->sel];
+	if (nsel(p) > 1)
+		snprintf(b, sizeof b, L("%d von %d Objekten ausgewählt%s"), nsel(p), p->n, fr);
+	else if (first_sel(p) >= 0) {
+		Ent *e = &p->e[first_sel(p)];
 		snprintf(b, sizeof b, "%d Objekte%s  -  %s: %s%s", p->n, fr, fit(nfont, e->disp, 260),
 		    kind(e), e->isdir ? "" : "");
 		if (!e->isdir) {
@@ -1442,6 +1499,8 @@ draw_status(void)
 	line(0, y, W, y, c_black);
 	text(nfont, 8, y + 13, b, c_black);
 }
+
+static void draw_drag(void);
 
 static void
 redraw(void)
@@ -1477,6 +1536,8 @@ redraw(void)
 	draw_toolbar();
 	draw_addr();
 	draw_status();
+	if (drag_kind >= 5)
+		draw_drag();
 	XCopyArea(dpy, bb, win, gc, 0, 0, W, H, 0, 0);
 	XFlush(dpy);
 }
@@ -2021,9 +2082,9 @@ do_rename(Pane *p)
 	const char *lines[] = { "Neuer Name:", NULL };
 	Ent *e;
 
-	if (p->sel < 0)
+	if (first_sel(p) < 0)
 		return;
-	e = &p->e[p->sel];
+	e = &p->e[first_sel(p)];
 	snprintf(name, sizeof name, "%s", e->name);
 	if (dialog(lines, name, sizeof name, "Abbrechen", "Umbenennen") != 1 || !name[0] ||
 	    !strcmp(name, e->name))
@@ -2042,33 +2103,14 @@ do_rename(Pane *p)
 	load_pane(p, p->path, name);
 }
 
-static void
-do_trash(Pane *p)
+/* move one entry of p into the trash; 0 on success */
+static int
+trash_one(Pane *p, Ent *e)
 {
 	char from[PATH_MAX], to[PATH_MAX];
-	Ent *e;
 	char *argv[5];
 
-	if (p->sel < 0)
-		return;
-	e = &p->e[p->sel];
 	join(from, sizeof from, p->path, e->name);
-	if (!strncmp(from, trashdir, strlen(trashdir))) {
-		const char *lines[] = { "Endgültig löschen?", NULL, NULL };
-		char *d = latin1(e->name);
-		lines[0] = L("Endgültig löschen?");
-		lines[1] = d;
-		if (dialog(lines, NULL, 0, "Abbrechen", L("Löschen")) == 1) {
-			argv[0] = "/bin/rm";
-			argv[1] = "-rf";
-			argv[2] = from;
-			argv[3] = NULL;
-			run_wait(argv);
-		}
-		free(d);
-		reload_all();
-		return;
-	}
 	mkdir(trashdir, 0700);
 	join(to, sizeof to, trashdir, e->name);
 	if (access(to, F_OK) == 0) {	/* name taken in the trash: add a number */
@@ -2081,81 +2123,168 @@ do_trash(Pane *p)
 				break;
 		}
 	}
-	if (rename(from, to) < 0) {
-		if (errno != EXDEV) {
-			message(L("Konnte nicht in den Papierkorb legen:"), strerror(errno));
-			return;
-		}
-		argv[0] = "/bin/mv";
-		argv[1] = from;
-		argv[2] = to;
-		argv[3] = NULL;
-		if (run_wait(argv) != 0)
-			message(L("Konnte nicht in den Papierkorb legen."), NULL);
+	if (rename(from, to) == 0)
+		return 0;
+	if (errno != EXDEV) {
+		message(L("Konnte nicht in den Papierkorb legen:"), strerror(errno));
+		return -1;
 	}
+	argv[0] = "/bin/mv";
+	argv[1] = from;
+	argv[2] = to;
+	argv[3] = NULL;
+	if (run_wait(argv) != 0) {
+		message(L("Konnte nicht in den Papierkorb legen."), NULL);
+		return -1;
+	}
+	return 0;
+}
+
+static void
+do_trash(Pane *p)
+{
+	int i, n = nsel(p);
+	char *argv[5];
+
+	if (n == 0)
+		return;
+	if (!strncmp(p->path, trashdir, strlen(trashdir))) {
+		const char *lines[] = { NULL, NULL, NULL };
+		char l2[300], *d = NULL;
+		lines[0] = L("Endgültig löschen?");
+		if (n == 1) {
+			d = latin1(p->e[first_sel(p)].name);
+			lines[1] = d;
+		} else {
+			snprintf(l2, sizeof l2, "%d Objekte", n);
+			lines[1] = l2;
+		}
+		if (dialog(lines, NULL, 0, "Abbrechen", L("Löschen")) == 1)
+			for (i = 0; i < p->n; i++)
+				if (is_sel(p, i)) {
+					char from[PATH_MAX];
+					join(from, sizeof from, p->path, p->e[i].name);
+					argv[0] = "/bin/rm";
+					argv[1] = "-rf";
+					argv[2] = from;
+					argv[3] = NULL;
+					run_wait(argv);
+				}
+		free(d);
+		reload_all();
+		return;
+	}
+	for (i = 0; i < p->n; i++)
+		if (is_sel(p, i) && trash_one(p, &p->e[i]) < 0)
+			break;
 	reload_all();
+}
+
+/*
+ * Copy or move the selected entries of p into the folder dest.
+ * mode 0 copy, 1 move, 2 like the Finder: move on the same disk, copy to
+ * another one. Returns the number of entries transferred.
+ */
+static int
+transfer(Pane *p, const char *dest, int mode)
+{
+	struct stat sd, sf;
+	int i, done = 0, all = 0;
+	char *argv[6];
+
+	if (!strcmp(p->path, dest) || stat(dest, &sd) < 0 || !S_ISDIR(sd.st_mode))
+		return 0;
+	XDefineCursor(dpy, win, cur_watch);
+	XFlush(dpy);
+	for (i = 0; i < p->n; i++) {
+		char from[PATH_MAX], to[PATH_MAX];
+		Ent *e = &p->e[i];
+		int move;
+		if (!is_sel(p, i))
+			continue;
+		join(from, sizeof from, p->path, e->name);
+		join(to, sizeof to, dest, e->name);
+		/* a folder cannot go into itself */
+		if (!strncmp(dest, from, strlen(from)) && (dest[strlen(from)] == '/' || !dest[strlen(from)])) {
+			message(L("Ein Ordner kann nicht in sich selbst gelegt werden."), NULL);
+			continue;
+		}
+		move = mode == 1 || (mode == 2 && lstat(from, &sf) == 0 && sf.st_dev == sd.st_dev);
+		if (access(to, F_OK) == 0 && !all) {
+			char l1[PATH_MAX + 64];
+			char *dn = latin1(e->name);
+			const char *q[] = { l1, L("Ersetzen?"), NULL };
+			int r;
+			snprintf(l1, sizeof l1, L("Am Ziel gibt es schon \"%s\"."), dn);
+			free(dn);
+			r = dialog(q, NULL, 0, "Abbrechen", "Ersetzen");
+			if (r != 1)
+				break;
+		}
+		if (access(to, F_OK) == 0) {
+			argv[0] = "/bin/rm";
+			argv[1] = "-rf";
+			argv[2] = to;
+			argv[3] = NULL;
+			run_wait(argv);
+		}
+		if (move && rename(from, to) == 0) {
+			done++;
+			continue;
+		}
+		if (move) {
+			argv[0] = "/bin/mv";
+			argv[1] = from;
+			argv[2] = to;
+			argv[3] = NULL;
+		} else {
+			argv[0] = "/bin/cp";
+			argv[1] = "-Rp";
+			argv[2] = from;
+			argv[3] = to;
+			argv[4] = NULL;
+		}
+		if (run_wait(argv) != 0) {
+			message(move ? L("Bewegen ist fehlgeschlagen.") : L("Kopieren ist fehlgeschlagen."), NULL);
+			break;
+		}
+		done++;
+	}
+	XDefineCursor(dpy, win, cur_arrow);
+	reload_all();
+	return done;
 }
 
 static void
 do_copymove(Pane *p, int move)
 {
 	Pane *o = &pane[1 - (p - pane)];
-	char from[PATH_MAX], to[PATH_MAX], l1[PATH_MAX + 64];
+	char l1[PATH_MAX + 64], l2[PATH_MAX + 16];
 	const char *lines[3];
-	char *argv[6], *dn, *dd;
-	Ent *e;
-	int r;
+	char *dd;
+	int n = nsel(p);
 
-	if (!dual || p->sel < 0)
+	if (!dual || n == 0)
 		return;
-	e = &p->e[p->sel];
-	join(from, sizeof from, p->path, e->name);
-	join(to, sizeof to, o->path, e->name);
 	if (!strcmp(p->path, o->path)) {
 		message(L("Beide Bereiche zeigen denselben Ordner."), NULL);
 		return;
 	}
-	dn = latin1(e->name);
+	if (n == 1) {
+		char *dn = latin1(p->e[first_sel(p)].name);
+		snprintf(l1, sizeof l1, "%s \"%s\"", move ? L("Bewegen:") : L("Kopieren:"), dn);
+		free(dn);
+	} else
+		snprintf(l1, sizeof l1, "%s %d Objekte", move ? L("Bewegen:") : L("Kopieren:"), n);
 	dd = latin1(o->path);
-	snprintf(l1, sizeof l1, "%s \"%s\"", move ? L("Bewegen:") : L("Kopieren:"), dn);
-	lines[0] = l1;
-	{
-		static char l2[PATH_MAX + 16];
-		snprintf(l2, sizeof l2, "nach %s", dd);
-		lines[1] = l2;
-	}
-	lines[2] = NULL;
-	r = dialog(lines, NULL, 0, "Abbrechen", move ? "Bewegen" : "Kopieren");
-	free(dn);
+	snprintf(l2, sizeof l2, "nach %s", dd);
 	free(dd);
-	if (r != 1)
+	lines[0] = l1;
+	lines[1] = l2;
+	lines[2] = NULL;
+	if (dialog(lines, NULL, 0, "Abbrechen", move ? "Bewegen" : "Kopieren") != 1)
 		return;
-	if (access(to, F_OK) == 0) {
-		const char *q[] = { L("Am Ziel gibt es schon ein Objekt mit diesem Namen."), L("Ersetzen?"), NULL };
-		if (dialog(q, NULL, 0, "Abbrechen", "Ersetzen") != 1)
-			return;
-		argv[0] = "/bin/rm";
-		argv[1] = "-rf";
-		argv[2] = to;
-		argv[3] = NULL;
-		run_wait(argv);
-	}
-	if (move) {
-		argv[0] = "/bin/mv";
-		argv[1] = from;
-		argv[2] = to;
-		argv[3] = NULL;
-	} else {
-		argv[0] = "/bin/cp";
-		argv[1] = "-Rp";
-		argv[2] = from;
-		argv[3] = to;
-		argv[4] = NULL;
-	}
-	if (run_wait(argv) != 0)
-		message(move ? L("Bewegen ist fehlgeschlagen.") : L("Kopieren ist fehlgeschlagen."), NULL);
-	reload_all();
-	load_pane(o, o->path, e->name);
+	transfer(p, o->path, move);
 }
 
 static void
@@ -2168,9 +2297,9 @@ do_info(Pane *p)
 	struct group *gr;
 	char *d;
 
-	if (p->sel < 0)
+	if (first_sel(p) < 0)
 		return;
-	e = &p->e[p->sel];
+	e = &p->e[first_sel(p)];
 	join(full, sizeof full, p->path, e->name);
 	d = latin1(e->name);
 	snprintf(l[0], sizeof l[0], "%.120s  (%s)", d, kind(e));
@@ -2318,7 +2447,8 @@ context_menu(int i, int idx, int rx, int ry)
 	Pane *p = &pane[i];
 
 	if (idx >= 0) {
-		p->sel = idx;
+		if (!is_sel(p, idx))
+			select_only(p, idx);
 		redraw();
 		items[n++] = M_OPEN;
 		items[n++] = M_INFO;
@@ -2331,7 +2461,7 @@ context_menu(int i, int idx, int rx, int ry)
 		items[n++] = M_SEP;
 		items[n++] = M_TRASH;
 	} else {
-		p->sel = -1;
+		select_only(p, -1);
 		redraw();
 		items[n++] = M_NEWDIR;
 		items[n++] = M_TERM;
@@ -2494,10 +2624,152 @@ button_press(XButtonEvent *e)
 			open_entry(p, idx);
 			return;
 		}
-		p->sel = idx;
 		p->lastidx = idx;
 		p->lastclick = e->time;
+		drag_pane = i;
+		drag_x0 = drag_cx = x;
+		drag_y0 = drag_cy = y;
+		drag_idx = idx;
+		drag_add = (e->state & (ShiftMask | Mod4Mask)) != 0;
+		if (idx < 0) {			/* empty area: selection rectangle */
+			if (!drag_add)
+				select_only(p, -1);
+			else if (p->sel >= 0) {	/* keep the focus item as a mark */
+				p->e[p->sel].mark = 1;
+				p->sel = -1;
+			}
+			for (int k = 0; k < p->n; k++)	/* remember the marks before */
+				p->e[k].mark = p->e[k].mark ? 2 : 0;
+			drag_kind = 6;
+			return;
+		}
+		if (drag_add) {			/* Shift/Command: toggle this item */
+			if (is_sel(p, idx)) {
+				if (idx == p->sel)
+					p->sel = -1;
+				p->e[idx].mark = 0;
+				return;
+			}
+			p->e[idx].mark = 1;
+		} else if (!is_sel(p, idx))
+			select_only(p, idx);
+		drag_kind = 4;
 	}
+}
+
+/* outline of item i in the window, 0 if it is not drawn */
+static int
+item_rect(Pane *p, int i, int *x, int *y, int *w, int *h)
+{
+	if (p->view == V_ICONS) {
+		int cols = icon_cols(p);
+		*x = p->lx + 2 + (i % cols) * ICON_CW + 4;
+		*y = p->ly + 4 + (i / cols) * ICON_CH - p->scroll;
+		*w = ICON_CW - 8;
+		*h = ICON_CH - 6;
+	} else {
+		*x = p->lx + 2;
+		*y = p->ly + 2 + i * ROW_H - p->scroll;
+		*w = p->view == V_DETAILS ? p->lw - 4 : 24 + tw(nfont, fit(nfont, p->e[i].disp, p->lw - 30)) + 6;
+		*h = ROW_H;
+	}
+	return *y + *h > p->ly && *y < p->ly + p->lh;
+}
+
+/* folder under the pointer while dragging items into drop_dest */
+static void
+find_drop(int x, int y)
+{
+	Pane *src = &pane[drag_pane];
+	int i, idx;
+
+	drop_dest[0] = 0;
+	if (x < tree_w) {
+		int top = TOOL_H + ADDR_H + HDR_H;
+		i = (y - top - 2 + tree_scroll) / ROW_H;
+		if (y >= top && i >= 0 && i < nrows) {
+			snprintf(drop_dest, sizeof drop_dest, "%s", rows[i].n->path);
+			drop_x = 2;
+			drop_y = top + 2 + i * ROW_H - tree_scroll;
+			drop_w = tree_w - SB - 4;
+			drop_h = ROW_H;
+		}
+	} else if ((i = pane_at(x, y)) >= 0) {
+		Pane *p = &pane[i];
+		idx = item_at(p, x, y);
+		if (idx >= 0 && p->e[idx].isdir && !(p == src && is_sel(p, idx))) {
+			join(drop_dest, sizeof drop_dest, p->path, p->e[idx].name);
+			item_rect(p, idx, &drop_x, &drop_y, &drop_w, &drop_h);
+		} else if (idx != -2 && p != src) {
+			snprintf(drop_dest, sizeof drop_dest, "%s", p->path);
+			drop_x = p->lx;
+			drop_y = p->ly;
+			drop_w = p->lw;
+			drop_h = p->lh;
+		}
+	}
+	if (drop_dest[0] && !strcmp(drop_dest, src->path))
+		drop_dest[0] = 0;
+}
+
+static void
+dashed_rect(int x, int y, int w, int h)
+{
+	XSetForeground(dpy, gc, c_black);
+	XSetLineAttributes(dpy, gc, 1, LineOnOffDash, CapButt, JoinMiter);
+	XDrawRectangle(dpy, bb, gc, x, y, w - 1, h - 1);
+	XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+/* rectangle, item outlines and drop target, drawn over the window */
+static void
+draw_drag(void)
+{
+	Pane *p = &pane[drag_pane];
+	int i, x, y, w, h;
+
+	if (drag_kind == 6)
+		dashed_rect(drag_x0 < drag_cx ? drag_x0 : drag_cx, drag_y0 < drag_cy ? drag_y0 : drag_cy,
+		    abs(drag_cx - drag_x0) + 1, abs(drag_cy - drag_y0) + 1);
+	if (drag_kind != 5)
+		return;
+	XSetClipRectangles(dpy, gc, 0, 0, &(XRectangle){ 0, TOOL_H + ADDR_H, W, H - STAT_H - TOOL_H - ADDR_H }, 1, Unsorted);
+	for (i = 0; i < p->n; i++)
+		if (is_sel(p, i) && item_rect(p, i, &x, &y, &w, &h))
+			dashed_rect(x + drag_cx - drag_x0, y + drag_cy - drag_y0, w, h);
+	if (drop_dest[0]) {
+		XSetForeground(dpy, gc, c_black);
+		XSetLineAttributes(dpy, gc, 2, LineSolid, CapButt, JoinMiter);
+		XDrawRectangle(dpy, bb, gc, drop_x + 1, drop_y + 1, drop_w - 2, drop_h - 2);
+		XSetLineAttributes(dpy, gc, 0, LineSolid, CapButt, JoinMiter);
+	}
+	XSetClipMask(dpy, gc, None);
+}
+
+static void
+button_release(XButtonEvent *e)
+{
+	Pane *p = &pane[drag_pane];
+	int k = drag_kind;
+
+	drag_kind = 0;
+	if (k == 4 && !drag_add && drag_idx >= 0 && nsel(p) > 1)
+		select_only(p, drag_idx);	/* plain click inside a selection */
+	else if (k == 6)
+		for (int i = 0; i < p->n; i++)
+			p->e[i].mark = p->e[i].mark != 0;
+	else if (k == 5) {
+		find_drop(e->x, e->y);
+		if (drop_dest[0]) {
+			char dest[PATH_MAX];
+			snprintf(dest, sizeof dest, "%s", drop_dest);
+			drop_dest[0] = 0;
+			/* Option (Alt) or Ctrl held at release copies, otherwise like the
+			   Finder: move on the same disk (Alt+press is the window manager move) */
+			transfer(p, dest, (e->state & (Mod1Mask | ControlMask)) ? 0 : 2);
+		}
+	}
+	drop_dest[0] = 0;
 }
 
 static void
@@ -2520,6 +2792,29 @@ motion(XMotionEvent *e)
 	} else if (drag_kind == 3) {
 		tree_w = e->x;
 		layout();
+	} else if (drag_kind == 4 || drag_kind == 5) {
+		drag_cx = e->x;
+		drag_cy = e->y;
+		if (drag_kind == 4 && abs(drag_cx - drag_x0) + abs(drag_cy - drag_y0) > 4)
+			drag_kind = 5;
+		if (drag_kind == 5)
+			find_drop(e->x, e->y);
+	} else if (drag_kind == 6) {
+		Pane *p = &pane[drag_pane];
+		int i, x, y, w, h, x0, y0, x1, y1;
+		drag_cx = e->x;
+		drag_cy = e->y;
+		x0 = drag_x0 < drag_cx ? drag_x0 : drag_cx;
+		x1 = drag_x0 < drag_cx ? drag_cx : drag_x0;
+		y0 = drag_y0 < drag_cy ? drag_y0 : drag_cy;
+		y1 = drag_y0 < drag_cy ? drag_cy : drag_y0;
+		for (i = 0; i < p->n; i++) {
+			int in;
+			item_rect(p, i, &x, &y, &w, &h);
+			in = x < x1 && x + w > x0 && y < y1 && y + h > y0;
+			if (p->e[i].mark != 2)	/* 2: marked before (Shift adds) */
+				p->e[i].mark = in;
+		}
 	}
 }
 
@@ -2533,7 +2828,7 @@ move_sel(int d)
 		return;
 	if (s < 0) s = 0;
 	if (s >= p->n) s = p->n - 1;
-	p->sel = s;
+	select_only(p, s);
 	show_sel(p);
 }
 
@@ -2567,6 +2862,10 @@ do_action(int a)
 	case A_TERMINAL: do_terminal(p); break;
 	case A_PAPIERKORB: do_trash(p); break;
 	case A_INFO: do_info(p); break;
+	case A_ALLE:
+		for (int k = 0; k < p->n; k++)
+			p->e[k].mark = 1;
+		break;
 	}
 }
 
@@ -2697,8 +2996,8 @@ key_press(XKeyEvent *e)
 		else if (p->sel >= 0 && p->e[p->sel].isdir)
 			open_entry(p, p->sel);
 		break;
-	case XK_Home: p->sel = 0; show_sel(p); break;
-	case XK_End: p->sel = p->n - 1; show_sel(p); break;
+	case XK_Home: select_only(p, 0); show_sel(p); break;
+	case XK_End: select_only(p, p->n - 1); show_sel(p); break;
 	case XK_Prior: move_sel(-(p->lh / ROW_H)); break;
 	case XK_Next: move_sel(p->lh / ROW_H); break;
 	default:
@@ -2810,7 +3109,7 @@ main(int argc, char **argv)
 	struct sigaction sact;
 
 	if (!(dpy = XOpenDisplay(NULL))) {
-		fprintf(stderr, "pbfinder: kann X nicht öffnen\n");
+		fprintf(stderr, "pbfinder: kein X-Server erreichbar. Zuerst die Oberfläche starten: pbwm-start\n");
 		return 1;
 	}
 	memset(&sact, 0, sizeof sact);
@@ -2925,6 +3224,10 @@ main(int argc, char **argv)
 			redraw();
 			break;
 		case ButtonRelease:
+			if (drag_kind >= 4) {
+				button_release(&ev.xbutton);
+				redraw();
+			}
 			drag_kind = 0;
 			break;
 		case MotionNotify:

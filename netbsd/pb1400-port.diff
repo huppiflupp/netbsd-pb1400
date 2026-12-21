@@ -1343,10 +1343,10 @@ index 000000000..efbaa084e
 +}
 diff --git a/sys/arch/evbppc/pb1400/dev/ecscfb.c b/sys/arch/evbppc/pb1400/dev/ecscfb.c
 new file mode 100644
-index 000000000..172f9ce97
+index 000000000..2aee877d8
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/dev/ecscfb.c
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,351 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -1586,14 +1586,36 @@ index 000000000..172f9ce97
 +}
 +
 +/*
-+ * wsdisplay brightness (0-255) and backlight (0/1) through the PMU.  The PMU
-+ * level has 7 bits; pbpmu may attach after ecscfb, then the calls return ENODEV.
++ * wsdisplay brightness (0-255) and backlight (0/1) through the PMU backlight
++ * command 0x41.  Its 7-bit level runs the other way round: measured on a
++ * PowerBook 1400cs with a camera, 1 is the brightest, the light fades from
++ * about 60 on and is off from about 100; 0 is dim again.  So 1-255 maps to
++ * 96-1 and "off" (backlight 0 or brightness 0) sends 127.  The power control
++ * bit for the backlight (pbpmu_set_backlight) is not used: unverified here.
++ * pbpmu may attach after ecscfb, then the calls return ENODEV.
 + */
++#define ECSCFB_PMU_OFF		127
++#define ECSCFB_PMU_DIM		96
++#define ECSCFB_PMU_BRIGHT	1
++
++static int ecscfb_level = 255;		/* wsdisplay brightness */
++static int ecscfb_light = 1;		/* wsdisplay backlight */
++
++static int
++ecscfb_pmu_level(int val)
++{
++
++	if (val <= 0)
++		return ECSCFB_PMU_OFF;
++	return ECSCFB_PMU_DIM -
++	    (val - 1) * (ECSCFB_PMU_DIM - ECSCFB_PMU_BRIGHT) / 254;
++}
++
 +static int
 +ecscfb_get_brightness(void *cookie, int *val)
 +{
 +
-+	*val = pbpmu_get_brightness() * 255 / 127;
++	*val = ecscfb_level;
 +	return 0;
 +}
 +
@@ -1605,23 +1627,24 @@ index 000000000..172f9ce97
 +		val = 0;
 +	if (val > 255)
 +		val = 255;
-+	return pbpmu_set_brightness((val * 127 + 127) / 255);
++	ecscfb_level = val;
++	if (!ecscfb_light)
++		return 0;
++	return pbpmu_set_brightness(ecscfb_pmu_level(val));
 +}
 +
 +static int
 +ecscfb_upd_brightness(void *cookie, int delta)
 +{
-+	int val;
 +
-+	ecscfb_get_brightness(cookie, &val);
-+	return ecscfb_set_brightness(cookie, val + delta);
++	return ecscfb_set_brightness(cookie, ecscfb_level + delta);
 +}
 +
 +static int
 +ecscfb_get_backlight(void *cookie, int *val)
 +{
 +
-+	*val = pbpmu_get_backlight();
++	*val = ecscfb_light;
 +	return 0;
 +}
 +
@@ -1629,7 +1652,9 @@ index 000000000..172f9ce97
 +ecscfb_set_backlight(void *cookie, int val)
 +{
 +
-+	return pbpmu_set_backlight(val);
++	ecscfb_light = val != 0;
++	return pbpmu_set_brightness(ecscfb_light ?
++	    ecscfb_pmu_level(ecscfb_level) : ECSCFB_PMU_OFF);
 +}
 +
 +static struct genfb_parameter_callback ecscfb_brightness_cb = {
@@ -2242,10 +2267,10 @@ index 000000000..809f391b9
 +}
 diff --git a/sys/arch/evbppc/pb1400/dev/pbpmu.c b/sys/arch/evbppc/pb1400/dev/pbpmu.c
 new file mode 100644
-index 000000000..82dbdb642
+index 000000000..b2a9dd1d7
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/dev/pbpmu.c
-@@ -0,0 +1,1171 @@
+@@ -0,0 +1,1191 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -2610,8 +2635,9 @@ index 000000000..82dbdb642
 +}
 +
 +/*
-+ * hw.pbpmu_brightness: backlight via PMU command 0x41 (one data byte, Mac OS
-+ * sends 0x7f at startup).  Reads return the last value written (-1 = unknown).
++ * hw.pbpmu_brightness: backlight via PMU command 0x41 (one data byte).  The
++ * level is inverted: 1 brightest, from about 100 on the light is off (0x7f).
++ * Reads return the last value written (-1 = unknown).
 + */
 +static int pbpmu_brightness = -1;
 +static int pbpmu_backlight = 1;
@@ -3249,6 +3275,25 @@ index 000000000..82dbdb642
 +
 +	if (resp[1] & PMU_INT_ADB)
 +		pbpmu_adb_handler(sc, len - 1, &resp[1]);
++	else {
++		/*
++		 * Other PMU events (brightness/volume buttons, PC Card,
++		 * environment): not handled yet, log the first ones so the
++		 * buttons of the real machine can be identified.
++		 */
++		static int pbpmu_events_logged;
++		char buf[3 * 16 + 1];
++		int i, n = 0;
++
++		if (pbpmu_events_logged < 64) {
++			pbpmu_events_logged++;
++			for (i = 1; i < len && i < 16; i++)
++				n += snprintf(buf + n, sizeof(buf) - n, " %02x",
++				    resp[i]);
++			printf("%s: PMU event, %d bytes:%s\n",
++			    device_xname(sc->sc_dev), len - 1, buf);
++		}
++	}
 +
 +	return 1;
 +}

@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include "tasten.h"
+#include "dateiwahl.h"
 
 #define TOOL_H 26
 #define FIND_H 50
@@ -1754,6 +1755,7 @@ error_box(const char *what, const char *p)
 /* ---------- actions ---------- */
 
 static int do_save(int ask);
+static int choose_file(int save, const char *name, char *out, size_t len);
 
 /* returns 1 if it is fine to throw the text away */
 static int
@@ -1778,26 +1780,19 @@ static int
 do_save(int ask)
 {
 	if (ask || !*path) {
-		Field f;
-		const char *b[] = { "Abbrechen", "Sichern" };
-		memset(&f, 0, sizeof f);
-		if (*path)
-			snprintf(f.s, FLEN, "%s", path);
-		else {
-			char cwd[PATH_MAX];
-			snprintf(f.s, FLEN, "%s/Ohne Titel.txt", getcwd(cwd, sizeof cwd) ? cwd : ".");
-		}
-		if (dialog("Sichern unter:", &f, 1, b, 2) != 1 || !f.n)
+		char fs[PATH_MAX];
+
+		if (!choose_file(1, *path ? base_name() : "Ohne Titel.txt", fs, sizeof fs))
 			return -1;
-		if (access(f.s, F_OK) == 0 && strcmp(f.s, path)) {
+		if (access(fs, F_OK) == 0 && strcmp(fs, path)) {
 			char m[PATH_MAX + 64];
 			const char *b2[] = { "Abbrechen", "Ersetzen" };
-			snprintf(m, sizeof m, "»%s« gibt es schon. Ersetzen?", f.s);
+			snprintf(m, sizeof m, "»%s« gibt es schon. Ersetzen?", fs);
 			if (dialog(m, NULL, 0, b2, 2) != 1)
 				return -1;
 		}
-		if (save_file(f.s) < 0) {
-			error_box("Sichern von", f.s);
+		if (save_file(fs) < 0) {
+			error_box("Sichern von", fs);
 			return -1;
 		}
 	} else if (save_file(path) < 0) {
@@ -1806,6 +1801,35 @@ do_save(int ask)
 	}
 	set_msg("Gesichert");
 	return 0;
+}
+
+/* ---------- file chooser ---------- */
+
+static void
+chooser_expose(XEvent *ev)
+{
+	if (ev->xany.window == win)
+		XCopyArea(dpy, bb, win, gc, 0, 0, W, H, 0, 0);
+}
+
+/* graphical chooser (gemeinsam/dateiwahl.h); start in the folder of the
+   current file, or the working directory. 1 = chosen */
+static int
+choose_file(int save, const char *name, char *out, size_t len)
+{
+	DwUmgebung u = { dpy, win, font, nfont, c_black, c_white, c_gray, cur_arrow, chooser_expose };
+	char dir[PATH_MAX], cwd[PATH_MAX];
+
+	if (*path) {
+		char *sl;
+		snprintf(dir, sizeof dir, "%s", path);
+		if ((sl = strrchr(dir, '/')))
+			*(sl == dir ? sl + 1 : sl) = 0;
+		else
+			snprintf(dir, sizeof dir, "%s", getcwd(cwd, sizeof cwd) ? cwd : ".");
+	} else
+		snprintf(dir, sizeof dir, "%s", getcwd(cwd, sizeof cwd) ? cwd : ".");
+	return dateiwahl(&u, save, dir, name, out, len);
 }
 
 static void
@@ -1829,30 +1853,20 @@ spawn_self(const char *arg)
 static void
 do_open(void)
 {
-	Field f;
-	const char *b[] = { "Abbrechen", "Öffnen" };
-	char cwd[PATH_MAX];
+	char fs[PATH_MAX];
 
-	memset(&f, 0, sizeof f);
-	if (*path) {
-		char *sl;
-		snprintf(f.s, FLEN, "%s", path);
-		if ((sl = strrchr(f.s, '/')))
-			sl[1] = 0;
-	} else
-		snprintf(f.s, FLEN, "%s/", getcwd(cwd, sizeof cwd) ? cwd : "");
-	if (dialog("Datei öffnen:", &f, 1, b, 2) != 1 || !f.n)
+	if (!choose_file(0, *path ? base_name() : NULL, fs, sizeof fs))
 		return;
 	if (*path || modified() || nl > 1 || ln[0].n) {
-		spawn_self(f.s);	/* this window already has a text: new window */
+		spawn_self(fs);	/* this window already has a text: new window */
 		return;
 	}
-	if (load_file(f.s) < 0) {
+	if (load_file(fs) < 0) {
 		if (errno == ENOENT) {
-			snprintf(path, sizeof path, "%s", f.s);
+			snprintf(path, sizeof path, "%s", fs);
 			set_msg("Neue Datei");
 		} else
-			error_box("Öffnen von", f.s);
+			error_box("Öffnen von", fs);
 	}
 }
 
@@ -2823,7 +2837,7 @@ main(int argc, char **argv)
 			file = argv[i];
 	}
 	if (!(dpy = XOpenDisplay(NULL))) {
-		fprintf(stderr, "pbedit: kann X nicht öffnen\n");
+		fprintf(stderr, "pbedit: kein X-Server erreichbar. Zuerst die Oberfläche starten: pbwm-start\n");
 		return 1;
 	}
 	signal(SIGCHLD, SIG_IGN);
