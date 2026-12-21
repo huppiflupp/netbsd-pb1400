@@ -1401,10 +1401,10 @@ index 00000000..82a2e99a
 +#endif  /* MAME_APPLE_ECSC_H */
 diff --git a/src/mame/apple/macpb1400.cpp b/src/mame/apple/macpb1400.cpp
 new file mode 100644
-index 00000000..1d0178e2
+index 00000000..d77ac0f1
 --- /dev/null
 +++ b/src/mame/apple/macpb1400.cpp
-@@ -0,0 +1,1272 @@
+@@ -0,0 +1,1311 @@
 +// license:BSD-3-Clause
 +// copyright-holders:pb1400 project
 +/****************************************************************************
@@ -1587,7 +1587,9 @@ index 00000000..1d0178e2
 +//            still interrupt and show in the ICR after an acknowledge (level-triggered plus latch). Default
 +//            under PB_REAL=1: it keeps the measured fact (ICR 0x80 without a level until acknowledged, k17)
 +//            and lets the Mac OS 7.6 ROM start, which hangs at the grey screen with raw/encoded/winner.
-+	enum { WR_RAW, WR_ENCODED, WR_WINNER, WR_STICKY } m_whitney_rule = WR_RAW;
++//   display: like raw for the CPU line (only the pending latch, set by rising lines, interrupts), but
++//            reading the ICR shows the live level even when the latch is clear (test model)
++	enum { WR_RAW, WR_ENCODED, WR_WINNER, WR_STICKY, WR_DISPLAY } m_whitney_rule = WR_RAW;
 +	u8 m_icr_winner = 0;
 +	int icr_level() const;
 +	bool m_slot_edge = false;
@@ -1691,7 +1693,10 @@ index 00000000..1d0178e2
 +	void pbx_remap();
 +	// ROM start debugging: PB_TRACE68=<68k-address> samples the 68k PC (r24) at 20 kHz and
 +	// outputs the last different PCs when the address is reached (default: error path 0x4011103a)
-+	memory_passthrough_handler m_ata_tap_w, m_ata_tap_r;
++	memory_passthrough_handler m_ata_tap_w, m_ata_tap_r, m_io_tap_w, m_io_tap_r;
++	int m_io_cycles = 0, m_via1_cycles = 0;
++	u64 m_io_accesses = 0;
++	void io_wait(offs_t a);
 +	emu_timer *m_trace_timer = nullptr;
 +	u32 m_trace_target = 0, m_trace[64]{}, m_trace_skip_from = 0, m_trace_skip_to = 0;   // PB_TRACE68_SKIP=from:to
 +	int m_trace_pos = 0, m_trace_count = 1;   // PB_TRACE68_COUNT: output only on the n-th hit
@@ -1727,9 +1732,10 @@ index 00000000..1d0178e2
 +	m_bay_silent = env_on("PB_BAY", "silent");
 +	if (env_on("PB_WHITNEY_RULE", "encoded")) m_whitney_rule = WR_ENCODED;
 +	else if (env_on("PB_WHITNEY_RULE", "winner")) m_whitney_rule = WR_WINNER;
++	else if (env_on("PB_WHITNEY_RULE", "display")) m_whitney_rule = WR_DISPLAY;
 +	else if (env_on("PB_WHITNEY_RULE", "sticky") || (real && !getenv("PB_WHITNEY_RULE"))) m_whitney_rule = WR_STICKY;
 +	if (m_whitney_edge && m_whitney_rule != WR_RAW)
-+		osd_printf_info("macpb1400: Whitney pending rule %s\n", m_whitney_rule == WR_ENCODED ? "encoded" : m_whitney_rule == WR_WINNER ? "winner (test model)" : "sticky");
++		osd_printf_info("macpb1400: Whitney pending rule %s\n", m_whitney_rule == WR_ENCODED ? "encoded" : m_whitney_rule == WR_WINNER ? "winner (test model)" : m_whitney_rule == WR_DISPLAY ? "display (test model)" : "sticky");
 +	m_pmu_via2_only = real ? !env_on("PB_PMU_WIRING", "legacy-both") : env_on("PB_PMU_WIRING", "via2");
 +	if (m_pmu_via2_only)
 +		osd_printf_info("macpb1400: PMU handshake only on pseudo-VIA2 PB2/PB1\n");
@@ -1815,6 +1821,28 @@ index 00000000..1d0178e2
 +			[this](offs_t a, u64 &d, u64 m) { osd_printf_info("ATA W %.4f %08x %016x %016x pc %08x r24 %08x\n", machine().time().as_double(), a, d, m, u32(m_maincpu->pc()), u32(m_maincpu->state_int(PPC_R24))); });
 +		m_ata_tap_r = sp.install_read_tap(0x50f1a000, 0x50f1a0ff, "ata_log_r",
 +			[this](offs_t a, u64 &d, u64 m) { osd_printf_info("ATA R %.4f %08x %016x %016x pc %08x r24 %08x\n", machine().time().as_double(), a, d, m, u32(m_maincpu->pc()), u32(m_maincpu->state_int(PPC_R24))); });
++	}
++	// PB_IO_NS=<ns> (500 under PB_REAL=1): CPU time per access to the I/O bus 0x50f00000-0x50ffffff (real
++	// machine, sysctl machdep.iotime: 440-550 ns through the PBX, VIA1 1.27 us, writes not posted).
++	// PB_VIA1_NS (default 0: via_sync() already gives the measured 1.27 us) for VIA1. ATA data words are charged by PB_IDE_PIO_NS instead.
++	{
++		const char *rv = getenv("PB_REAL");
++		const bool real_io = rv && !strcmp(rv, "1");
++		const char *n = getenv("PB_IO_NS"), *v = getenv("PB_VIA1_NS");
++		const int io_ns = n ? atoi(n) : real_io ? 500 : 0;
++		// VIA1 accesses already wait for the VIA clock in via_sync() (~1.27 us measured), so no extra time
++		const int via_ns = v ? atoi(v) : 0;
++		m_io_cycles = int(u64(io_ns) * m_maincpu->clock() / 1'000'000'000);
++		m_via1_cycles = int(u64(via_ns) * m_maincpu->clock() / 1'000'000'000);
++		if (m_io_cycles || m_via1_cycles)
++		{
++			address_space &sp = m_maincpu->space(AS_PROGRAM);
++			m_io_tap_w = sp.install_write_tap(0x50f00000, 0x50ffffff, "io_time_w",
++				[this](offs_t a, u64 &d, u64 m) { io_wait(a); });
++			m_io_tap_r = sp.install_read_tap(0x50f00000, 0x50ffffff, "io_time_r",
++				[this](offs_t a, u64 &d, u64 m) { io_wait(a); });
++			osd_printf_info("macpb1400: I/O bus %d ns per access, VIA1 %d ns\n", io_ns, via_ns);
++		}
 +	}
 +	if (const char *z = getenv("PB_TRACE68"))
 +	{
@@ -1958,11 +1986,22 @@ index 00000000..1d0178e2
 +	m_maincpu->set_input_line(PPC_IRQ, line ? ASSERT_LINE : CLEAR_LINE);
 +}
 +
++void macpb1400_state::io_wait(offs_t a)
++{
++	if (machine().side_effects_disabled())
++		return;
++	a |= 0x50f00000;
++	if (m_pio_word_cycles && ((a & ~7) == 0x50f1a000 || (a & ~7) == 0x50f1a080))
++		return;   // ATA data port: PB_IDE_PIO_NS
++	m_maincpu->adjust_icount(-((a & 0xffffe000) == 0x50f00000 ? m_via1_cycles : m_io_cycles));
++	m_io_accesses++;
++}
++
 +u8 macpb1400_state::icr_r()
 +{
 +	const u8 level = icr_level();
 +	if (m_whitney_edge)
-+		m_icr = (m_icr_pending || (m_whitney_rule == WR_STICKY && level)) ? (0x80 | level) : 0;
++		m_icr = (m_icr_pending || ((m_whitney_rule == WR_STICKY || m_whitney_rule == WR_DISPLAY) && level)) ? (0x80 | level) : 0;
 +	else
 +		m_icr = level ? (0x80 | level) : 0;
 +	if (m_icr_trace > 0 && !machine().side_effects_disabled()) { m_icr_trace--; osd_printf_info("ICRT %.6f r %02x ipl %02x mask %d pc %08x\n", machine().time().as_double(), m_icr, m_ipl_pending, m_icr_mask, u32(m_maincpu->pc())); }

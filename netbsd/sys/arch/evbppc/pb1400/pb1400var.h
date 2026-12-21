@@ -155,6 +155,12 @@ void	pb1400_cnputc(dev_t, int);
 
 void	pb1400_pic_watchdog_start(void);
 
+/* dev/pbpmu.c: backlight (used by ecscfb for wsdisplay brightness/backlight) */
+int	pbpmu_set_brightness(int);	/* 0-127 */
+int	pbpmu_get_brightness(void);
+int	pbpmu_set_backlight(int);
+int	pbpmu_get_backlight(void);
+
 #endif /* _EVBPPC_PB1400_PB1400VAR_H_ */
 int	trex_io_mode(bus_space_tag_t, int);	/* dev/trex.c: 16-bit I/O variant */
 int	m2_baboon_pending(int);	/* pic_m2.c: Baboon flag for PB_IRQ_BAB(n) is set */

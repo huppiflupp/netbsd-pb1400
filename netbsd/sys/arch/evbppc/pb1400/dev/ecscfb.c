@@ -105,6 +105,7 @@ static struct genfb_ops ecscfb_ops = {
 	.genfb_mmap = ecscfb_mmap,
 };
 
+static struct genfb_parameter_callback ecscfb_brightness_cb, ecscfb_backlight_cb;
 static struct genfb_colormap_callback ecscfb_cmcb = {
 	.gcc_set_mapreg = ecscfb_set_mapreg,
 };
@@ -182,6 +183,10 @@ ecscfb_attach(device_t parent, device_t self, void *aux)
 	prop_dictionary_set_uint64(dict, "cmap_callback",
 	    (uintptr_t)&ecscfb_cmcb);
 	prop_dictionary_set_bool(dict, "is_console", pb1400_fbcons);
+	prop_dictionary_set_uint64(dict, "brightness_callback",
+	    (uintptr_t)&ecscfb_brightness_cb);
+	prop_dictionary_set_uint64(dict, "backlight_callback",
+	    (uintptr_t)&ecscfb_backlight_cb);
 	/*
 	 * Shadow framebuffer in RAM (~470 KB): rasops reads from RAM when scrolling
 	 * instead of from uncached VRAM and writes only to it.
@@ -230,6 +235,64 @@ ecscfb_set_mapreg(void *v, int idx, int r, int g, int b)
 	bus_space_write_1(sc->sc_bst, sc->sc_ioh, ECSC_CLUT_DATA, g);
 	bus_space_write_1(sc->sc_bst, sc->sc_ioh, ECSC_CLUT_DATA, b);
 }
+
+/*
+ * wsdisplay brightness (0-255) and backlight (0/1) through the PMU.  The PMU
+ * level has 7 bits; pbpmu may attach after ecscfb, then the calls return ENODEV.
+ */
+static int
+ecscfb_get_brightness(void *cookie, int *val)
+{
+
+	*val = pbpmu_get_brightness() * 255 / 127;
+	return 0;
+}
+
+static int
+ecscfb_set_brightness(void *cookie, int val)
+{
+
+	if (val < 0)
+		val = 0;
+	if (val > 255)
+		val = 255;
+	return pbpmu_set_brightness((val * 127 + 127) / 255);
+}
+
+static int
+ecscfb_upd_brightness(void *cookie, int delta)
+{
+	int val;
+
+	ecscfb_get_brightness(cookie, &val);
+	return ecscfb_set_brightness(cookie, val + delta);
+}
+
+static int
+ecscfb_get_backlight(void *cookie, int *val)
+{
+
+	*val = pbpmu_get_backlight();
+	return 0;
+}
+
+static int
+ecscfb_set_backlight(void *cookie, int val)
+{
+
+	return pbpmu_set_backlight(val);
+}
+
+static struct genfb_parameter_callback ecscfb_brightness_cb = {
+	.gpc_get_parameter = ecscfb_get_brightness,
+	.gpc_set_parameter = ecscfb_set_brightness,
+	.gpc_upd_parameter = ecscfb_upd_brightness,
+};
+
+static struct genfb_parameter_callback ecscfb_backlight_cb = {
+	.gpc_get_parameter = ecscfb_get_backlight,
+	.gpc_set_parameter = ecscfb_set_backlight,
+};
 
 static int
 ecscfb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag,

@@ -366,29 +366,74 @@ pbpmu_sysctl_battery(SYSCTLFN_ARGS)
  * sends 0x7f at startup).  Reads return the last value written (-1 = unknown).
  */
 static int pbpmu_brightness = -1;
+static int pbpmu_backlight = 1;
+
+/* Set the backlight level (0-127, PMU command 0x41); also used by ecscfb. */
+int
+pbpmu_set_brightness(int val)
+{
+	struct pbpmu_softc *sc = pbpmu_sc_power;
+	uint8_t arg[1], resp[4];
+
+	if (sc == NULL)
+		return ENODEV;
+	if (val < 0 || val > 0x7f)
+		return EINVAL;
+	arg[0] = val;
+	if (pbpmu_send(sc, 0x41, 1, arg, sizeof(resp), resp) < 0)
+		return EIO;
+	pbpmu_brightness = val;
+	return 0;
+}
+
+/* Last level written; Mac OS leaves 0x7f, so assume that before the first write. */
+int
+pbpmu_get_brightness(void)
+{
+
+	return pbpmu_brightness < 0 ? 0x7f : pbpmu_brightness;
+}
+
+/*
+ * Backlight on/off via power control 0x11 bit 0 (with bit 7 = switch on), the
+ * bit Apple's PowerBooks of this generation use for the backlight.  Not yet
+ * checked on the 1400.
+ */
+int
+pbpmu_set_backlight(int on)
+{
+	struct pbpmu_softc *sc = pbpmu_sc_power;
+	uint8_t arg[1], resp[4];
+
+	if (sc == NULL)
+		return ENODEV;
+	arg[0] = on ? 0x81 : 0x01;
+	if (pbpmu_send(sc, 0x11, 1, arg, sizeof(resp), resp) < 0)
+		return EIO;
+	pbpmu_backlight = on != 0;
+	return 0;
+}
+
+int
+pbpmu_get_backlight(void)
+{
+
+	return pbpmu_backlight;
+}
 
 static int
 pbpmu_sysctl_brightness(SYSCTLFN_ARGS)
 {
 	struct sysctlnode node = *rnode;
-	struct pbpmu_softc *sc = pbpmu_sc_power;
-	uint8_t arg[1], resp[4];
-	int val = pbpmu_brightness, error, n;
+	int val = pbpmu_brightness, error;
 
-	if (sc == NULL)
+	if (pbpmu_sc_power == NULL)
 		return ENODEV;
 	node.sysctl_data = &val;
 	error = sysctl_lookup(SYSCTLFN_CALL(&node));
 	if (error || newp == NULL)
 		return error;
-	if (val < 0 || val > 0x7f)
-		return EINVAL;
-	arg[0] = val;
-	n = pbpmu_send(sc, 0x41, 1, arg, sizeof(resp), resp);
-	if (n < 0)
-		return EIO;
-	pbpmu_brightness = val;
-	return 0;
+	return pbpmu_set_brightness(val);
 }
 
 /*

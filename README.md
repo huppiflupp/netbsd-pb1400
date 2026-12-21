@@ -27,10 +27,10 @@ blocks, so Mac OS stays installed next to NetBSD.
 | Expansion bay IDE (ATAPI CD-ROM) | works; an empty or silent bay is detected and skipped |
 | PC Card controller TREX, 2 sockets (`trex`) | works: 3Com 3C574-TX (`ep`), CompactFlash cards (`wdc`); card drivers can also be loadable modules (`if_ne_pcmcia`, `if_ep_pcmcia`, tested in the emulator) |
 | Battery / AC adapter via PMU (`pbpmu`, envsys) | `envstat` shows AC adapter, battery present, charging; charge/current/voltage untested (no battery) |
-| Backlight via PMU (`hw.pbpmu_brightness`) | command accepted by the PMU, visible effect not yet checked |
+| Backlight via PMU (`hw.pbpmu_brightness`, wsdisplay brightness/backlight) | command accepted by the PMU, visible effect not yet checked |
 | CPU idle (`machdep.idle_mode`) | DOZE (default) and NAP work: CPU asleep 96–98 % of idle time |
 | Sound output (Singer/EASC, 22 kHz stereo) (`pbaudio`) | works (playback only) |
-| X11 (Xorg wsfb) | runs, slowly; 48 MB RAM is tight |
+| X11 (Xorg wsfb) | runs, slowly; 48 MB RAM is tight. A System 7 style desktop (window manager, file manager, editor) is in [desktop/](desktop/) |
 | Serial port (SCC 85C30, `zstty`) | driver attaches, works in the emulator; power-up path from the ROM done, **no output on the real machine yet** (cable suspected) |
 | SCSI (NCR 53C80, `pbsbc`) | attaches; untested with devices on real hardware |
 | Floppy (82078), sleep, IrDA, sound input, video-out card | not supported (sleep: diagnostic only) |
@@ -46,6 +46,7 @@ A boot log from the real machine (`dmesg`, `vmstat -i`, `top`) is in [hardware-l
 | [`boot/`](boot/) | boot loader: 68k stage 1 in the HFS boot blocks (menu: 1 = Mac OS, 2 = NetBSD, 3 = rescue kernel), PowerPC stage 2 (MMU-off hand-off like BootX), and the tools to install it |
 | [`mac-installer/`](mac-installer/) | "PB1400 Boot", a small Mac OS program that installs the boot menu from inside Mac OS (Retro68) |
 | [`emulator/mame-pb1400.diff`](emulator/mame-pb1400.diff) | a MAME driver for the PowerBook 1400 (`macpb1400`), used for most of the development |
+| [`desktop/`](desktop/) | pbwm, pbfinder, pbedit: a small Xlib desktop in the style of System 7 |
 | [`docs/HARDWARE.md`](docs/HARDWARE.md) | addresses, interrupts, boot hand-off, TREX and PMU notes |
 | [`docs/FINDINGS.md`](docs/FINDINGS.md) | problems solved on the way — most of them invisible in the emulator |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | how to build and install |

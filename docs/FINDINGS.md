@@ -176,7 +176,8 @@ The PMU commands were taken from a trace of Mac OS 7.6 booting in the emulator (
   bit 2 battery present), charge, maximum charge, current (signed), voltage (formats 3/4; format 5 has
   16-bit values). Without a battery the real machine answers `ff 01 …` (format 0xff, only the AC bit).
   `pbpmu` reports this through envsys (`envstat`).
-- **Backlight:** `0x41` with one data byte (Mac OS sends 0x7f at startup, after `d9 00`).
+- **Backlight:** `0x41` with one data byte (Mac OS sends 0x7f at startup, after `d9 00`). `ecscfb` passes
+  wsdisplay's brightness (0–255) and backlight on/off to `pbpmu`, so `wsconsctl display.brightness` works.
 - **Sleep:** the ROM ORs 0x38 into the M2 interrupt control byte (0x50F2A003), sends `0x7f` with the four
   bytes "MATT" and marks the Power Manager globals with 'SARA' at `[$D18]+$112` (wake vector at `+$12`).
   `0x7e` + "MATT" is power off. The PowerPC reset vector takes a warm path (via a table at SPRG3) only after
@@ -206,6 +207,16 @@ were already in the "on" state and the SCC transmits (TX interrupts match the ch
 nothing arrived at the other end even under Mac OS with ZTerm, and the USB-serial adapter went hot.
 The serial console on real hardware is therefore still unverified; a new cable is needed.
 
+## Desktop (X11)
+
+- Xlib only: with 48 MB RAM, Xorg plus window manager, file manager, an xterm and the editor leave a few MB
+  free. GTK editors are out of reach, Motif (nedit) is not in the base system; hence own programs.
+- The X fonts of NetBSD's xbase (and of current Linux distributions) carry only the `iso10646-1` encoding;
+  font patterns ending in `iso8859-1` find nothing, patterns must end in `-*-*`.
+- A reparenting window manager that manages its own windows (the About box) sets its client event mask in
+  `manage()`; the window then has to select Expose again and be drawn once, the first Expose is already gone.
+- With one mouse button, Ctrl+click is the context menu, as on the classic Mac.
+
 ## Emulator (MAME) notes
 
 - The ROM needs machine ID 0x0A07 at 0x5FFFFFF8 to select the PowerBook 1400 product record
@@ -224,7 +235,8 @@ default of `emu/start.sh` when no other switches are given), each checked with a
 failed on the real machine and a later one that works: Whitney ICR pending latch, edge-only slot line
 on VIA2 CA1, CIS invalid for 300 ms after power-on, machine check from a silent media bay, PMU
 handshake wired only via VIA2, PC Card REG# honoured for I/O, latched TREX card interrupt, PC Card Vcc
-reaching the card, PMU power reply bytes, IDE PIO at ~900 ns per 16-bit word. Opt-in: silent serial
+reaching the card, PMU power reply bytes, IDE PIO at ~900 ns per 16-bit word, ~500 ns per I/O bus
+access (`PB_IO_NS`). Opt-in: silent serial
 line, CF eject on reboot. Still not modelled: caches and memory timing.
 
 **Whitney rule, checked against the Mac OS ROM.** A purely edge-triggered ICR model (a level that is

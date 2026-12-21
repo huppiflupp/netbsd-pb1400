@@ -1343,10 +1343,10 @@ index 000000000..efbaa084e
 +}
 diff --git a/sys/arch/evbppc/pb1400/dev/ecscfb.c b/sys/arch/evbppc/pb1400/dev/ecscfb.c
 new file mode 100644
-index 000000000..253f9dd33
+index 000000000..172f9ce97
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/dev/ecscfb.c
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,326 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -1454,6 +1454,7 @@ index 000000000..253f9dd33
 +	.genfb_mmap = ecscfb_mmap,
 +};
 +
++static struct genfb_parameter_callback ecscfb_brightness_cb, ecscfb_backlight_cb;
 +static struct genfb_colormap_callback ecscfb_cmcb = {
 +	.gcc_set_mapreg = ecscfb_set_mapreg,
 +};
@@ -1531,6 +1532,10 @@ index 000000000..253f9dd33
 +	prop_dictionary_set_uint64(dict, "cmap_callback",
 +	    (uintptr_t)&ecscfb_cmcb);
 +	prop_dictionary_set_bool(dict, "is_console", pb1400_fbcons);
++	prop_dictionary_set_uint64(dict, "brightness_callback",
++	    (uintptr_t)&ecscfb_brightness_cb);
++	prop_dictionary_set_uint64(dict, "backlight_callback",
++	    (uintptr_t)&ecscfb_backlight_cb);
 +	/*
 +	 * Shadow framebuffer in RAM (~470 KB): rasops reads from RAM when scrolling
 +	 * instead of from uncached VRAM and writes only to it.
@@ -1579,6 +1584,64 @@ index 000000000..253f9dd33
 +	bus_space_write_1(sc->sc_bst, sc->sc_ioh, ECSC_CLUT_DATA, g);
 +	bus_space_write_1(sc->sc_bst, sc->sc_ioh, ECSC_CLUT_DATA, b);
 +}
++
++/*
++ * wsdisplay brightness (0-255) and backlight (0/1) through the PMU.  The PMU
++ * level has 7 bits; pbpmu may attach after ecscfb, then the calls return ENODEV.
++ */
++static int
++ecscfb_get_brightness(void *cookie, int *val)
++{
++
++	*val = pbpmu_get_brightness() * 255 / 127;
++	return 0;
++}
++
++static int
++ecscfb_set_brightness(void *cookie, int val)
++{
++
++	if (val < 0)
++		val = 0;
++	if (val > 255)
++		val = 255;
++	return pbpmu_set_brightness((val * 127 + 127) / 255);
++}
++
++static int
++ecscfb_upd_brightness(void *cookie, int delta)
++{
++	int val;
++
++	ecscfb_get_brightness(cookie, &val);
++	return ecscfb_set_brightness(cookie, val + delta);
++}
++
++static int
++ecscfb_get_backlight(void *cookie, int *val)
++{
++
++	*val = pbpmu_get_backlight();
++	return 0;
++}
++
++static int
++ecscfb_set_backlight(void *cookie, int val)
++{
++
++	return pbpmu_set_backlight(val);
++}
++
++static struct genfb_parameter_callback ecscfb_brightness_cb = {
++	.gpc_get_parameter = ecscfb_get_brightness,
++	.gpc_set_parameter = ecscfb_set_brightness,
++	.gpc_upd_parameter = ecscfb_upd_brightness,
++};
++
++static struct genfb_parameter_callback ecscfb_backlight_cb = {
++	.gpc_get_parameter = ecscfb_get_backlight,
++	.gpc_set_parameter = ecscfb_set_backlight,
++};
 +
 +static int
 +ecscfb_ioctl(void *v, void *vs, u_long cmd, void *data, int flag,
@@ -2179,10 +2242,10 @@ index 000000000..809f391b9
 +}
 diff --git a/sys/arch/evbppc/pb1400/dev/pbpmu.c b/sys/arch/evbppc/pb1400/dev/pbpmu.c
 new file mode 100644
-index 000000000..295c4e441
+index 000000000..82dbdb642
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/dev/pbpmu.c
-@@ -0,0 +1,1044 @@
+@@ -0,0 +1,1171 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -2270,6 +2333,10 @@ index 000000000..295c4e441
 +#include <sys/callout.h>
 +#include <sys/sysctl.h>
 +#include <dev/sysmon/sysmonvar.h>
++#include <uvm/uvm_extern.h>
++#include <powerpc/psl.h>
++#include <powerpc/spr.h>
++#include <machine/cpu.h>
 +
 +#include <dev/clock_subr.h>
 +#include <dev/adb/adbvar.h>
@@ -2547,29 +2614,74 @@ index 000000000..295c4e441
 + * sends 0x7f at startup).  Reads return the last value written (-1 = unknown).
 + */
 +static int pbpmu_brightness = -1;
++static int pbpmu_backlight = 1;
++
++/* Set the backlight level (0-127, PMU command 0x41); also used by ecscfb. */
++int
++pbpmu_set_brightness(int val)
++{
++	struct pbpmu_softc *sc = pbpmu_sc_power;
++	uint8_t arg[1], resp[4];
++
++	if (sc == NULL)
++		return ENODEV;
++	if (val < 0 || val > 0x7f)
++		return EINVAL;
++	arg[0] = val;
++	if (pbpmu_send(sc, 0x41, 1, arg, sizeof(resp), resp) < 0)
++		return EIO;
++	pbpmu_brightness = val;
++	return 0;
++}
++
++/* Last level written; Mac OS leaves 0x7f, so assume that before the first write. */
++int
++pbpmu_get_brightness(void)
++{
++
++	return pbpmu_brightness < 0 ? 0x7f : pbpmu_brightness;
++}
++
++/*
++ * Backlight on/off via power control 0x11 bit 0 (with bit 7 = switch on), the
++ * bit Apple's PowerBooks of this generation use for the backlight.  Not yet
++ * checked on the 1400.
++ */
++int
++pbpmu_set_backlight(int on)
++{
++	struct pbpmu_softc *sc = pbpmu_sc_power;
++	uint8_t arg[1], resp[4];
++
++	if (sc == NULL)
++		return ENODEV;
++	arg[0] = on ? 0x81 : 0x01;
++	if (pbpmu_send(sc, 0x11, 1, arg, sizeof(resp), resp) < 0)
++		return EIO;
++	pbpmu_backlight = on != 0;
++	return 0;
++}
++
++int
++pbpmu_get_backlight(void)
++{
++
++	return pbpmu_backlight;
++}
 +
 +static int
 +pbpmu_sysctl_brightness(SYSCTLFN_ARGS)
 +{
 +	struct sysctlnode node = *rnode;
-+	struct pbpmu_softc *sc = pbpmu_sc_power;
-+	uint8_t arg[1], resp[4];
-+	int val = pbpmu_brightness, error, n;
++	int val = pbpmu_brightness, error;
 +
-+	if (sc == NULL)
++	if (pbpmu_sc_power == NULL)
 +		return ENODEV;
 +	node.sysctl_data = &val;
 +	error = sysctl_lookup(SYSCTLFN_CALL(&node));
 +	if (error || newp == NULL)
 +		return error;
-+	if (val < 0 || val > 0x7f)
-+		return EINVAL;
-+	arg[0] = val;
-+	n = pbpmu_send(sc, 0x41, 1, arg, sizeof(resp), resp);
-+	if (n < 0)
-+		return EIO;
-+	pbpmu_brightness = val;
-+	return 0;
++	return pbpmu_set_brightness(val);
 +}
 +
 +/*
@@ -2679,6 +2791,81 @@ index 000000000..295c4e441
 +	sc->sc_sme = NULL;
 +}
 +
++/*
++ * hw.pbpmu_sleeptest=1 (diagnostic, 2026-12-20): put the machine to sleep the
++ * way the Mac OS ROM does (M2-ICR |= 0x38, PMU 0x7f 'MATT', CPU in SLEEP) and
++ * find out how the PMU wakes it.  A soft reset lands in a stub at 0x100 that
++ * resumes here; a hard reset reboots the machine.  Devices are not
++ * reinitialised.
++ */
++extern uint32_t pb_sleep_save[];
++extern char pb_sreset_stub[], pb_sreset_stub_end[];
++int pb_sleep_enter(void);
++
++static int
++pbpmu_sysctl_sleeptest(SYSCTLFN_ARGS)
++{
++	struct sysctlnode node = *rnode;
++	struct pbpmu_softc *sc = pbpmu_sc_power;
++	volatile uint8_t *icr = (volatile uint8_t *)0x50f2a003;
++	static uint8_t vec_save[256];
++	uint8_t arg[4] = { 'M', 'A', 'T', 'T' }, resp[4], icr_old;
++	size_t sz = pb_sreset_stub_end - pb_sreset_stub;
++	register_t msr;
++	uint32_t tb0, tb1, a;
++	int val = 0, error, n, s, woke;
++
++	node.sysctl_data = &val;
++	error = sysctl_lookup(SYSCTLFN_CALL(&node));
++	if (error || newp == NULL || val != 1)
++		return error;
++	if (sc == NULL)
++		return ENODEV;
++	if (sz > sizeof(vec_save))
++		return EINVAL;
++
++	printf("pbpmu: sleep test: going to sleep, wake with a key\n");
++	delay(500000);
++	s = splhigh();
++	msr = mfmsr();
++	mtmsr(msr & ~PSL_EE);
++
++	memcpy(vec_save, (void *)0x100, sz);
++	memcpy((void *)0x100, pb_sreset_stub, sz);
++	__syncicache((void *)0x100, sz);
++	memset(pb_sleep_save, 0, 128);
++	for (a = 0; a < (uint32_t)ctob(physmem); a += 32)
++		__asm volatile("dcbf 0,%0" :: "r"(a) : "memory");
++	__asm volatile("sync");
++
++	icr_old = *icr;
++	*icr = icr_old | 0x38;
++	__asm volatile("eieio; sync");
++	n = pbpmu_send(sc, 0x7f, 4, arg, sizeof(resp), resp);
++	if (n < 0) {
++		woke = -1;
++		tb0 = tb1 = 0;
++	} else {
++		__asm volatile("mftb %0" : "=r"(tb0));
++		woke = pb_sleep_enter();
++		__asm volatile("mftb %0" : "=r"(tb1));
++	}
++
++	*icr = icr_old & 0x7f;
++	__asm volatile("eieio; sync");
++	memcpy((void *)0x100, vec_save, sz);
++	__syncicache((void *)0x100, sz);
++	mtmsr(msr);
++	splx(s);
++
++	printf("pbpmu: sleep test: PMU reply %d (%#x), woke %d, marker %08x, "
++	    "srr0 %08x srr1 %08x, tb sleep %u wake-stub %u\n", n, resp[0], woke,
++	    pb_sleep_save[29], pb_sleep_save[26], pb_sleep_save[27],
++	    tb1 - tb0, pb_sleep_save[28] - tb0);
++	pbpmu_init(sc);
++	return 0;
++}
++
 +static void
 +pbpmu_sysctl_setup(void)
 +{
@@ -2696,6 +2883,9 @@ index 000000000..295c4e441
 +	sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
 +	    CTLTYPE_INT, "pbpmu_brightness", SYSCTL_DESCR("Backlight level for PMU command 0x41 (0-127)"),
 +	    pbpmu_sysctl_brightness, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
++	sysctl_createv(NULL, 0, NULL, &n, CTLFLAG_PERMANENT | CTLFLAG_READWRITE,
++	    CTLTYPE_INT, "pbpmu_sleeptest", SYSCTL_DESCR("Write 1: sleep diagnostic (PMU 0x7f)"),
++	    pbpmu_sysctl_sleeptest, 0, NULL, 0, CTL_HW, CTL_CREATE, CTL_EOL);
 +}
 +
 +static void
@@ -5721,10 +5911,10 @@ index 000000000..81cfe25bf
 +}
 diff --git a/sys/arch/evbppc/pb1400/locore.S b/sys/arch/evbppc/pb1400/locore.S
 new file mode 100644
-index 000000000..e4fd38b46
+index 000000000..8710dbe1d
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/locore.S
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,355 @@
 +/*	$NetBSD$	*/
 +/*	$OpenBSD: locore.S,v 1.4 1997/01/26 09:06:38 rahnds Exp $	*/
 +
@@ -5986,6 +6176,94 @@ index 000000000..e4fd38b46
 + 	andi.	%r3, %r3, ~PSL_EE@l
 +	mtmsr	%r3
 +	blr
++
++
++/*
++ * Sleep diagnostic (2026-12-20).  pb_sleep_enter() saves the non-volatile
++ * state, selects SLEEP in HID0 and sets MSR[POW] with interrupts off.  If
++ * the PMU wakes the CPU with a soft reset, the stub copied to 0x100 records
++ * SRR0/SRR1/TB and a 'WAKE' marker in pb_sleep_save and returns to label 1
++ * with the saved MSR; pb_sleep_enter() then returns 1.
++ * pb_sleep_save layout (bytes): 0 r1, 4 r2, 8 r13-r31, 84 LR, 88 CR,
++ * 92 MSR, 96 resume PC, 100 HID0, 104 SRR0, 108 SRR1, 112 TB, 116 marker.
++ */
++	.data
++	.align	5
++	.globl	_C_LABEL(pb_sleep_save)
++_C_LABEL(pb_sleep_save):
++	.space	128
++	.text
++
++	.globl	_C_LABEL(pb_sleep_enter)
++_C_LABEL(pb_sleep_enter):
++	lis	%r4, _C_LABEL(pb_sleep_save)@ha
++	addi	%r4, %r4, _C_LABEL(pb_sleep_save)@l
++	stw	%r1, 0(%r4)
++	stw	%r2, 4(%r4)
++	stmw	%r13, 8(%r4)
++	mflr	%r5
++	stw	%r5, 84(%r4)
++	mfcr	%r5
++	stw	%r5, 88(%r4)
++	mfmsr	%r5
++	stw	%r5, 92(%r4)
++	lis	%r5, 1f@ha
++	addi	%r5, %r5, 1f@l
++	stw	%r5, 96(%r4)
++	mfspr	%r5, SPR_HID0
++	stw	%r5, 100(%r4)
++	dcbf	0, %r4
++	sync
++	lis	%r6, (HID0_DOZE | HID0_NAP | HID0_SLEEP)@h
++	andc	%r5, %r5, %r6
++	lis	%r6, HID0_SLEEP@h
++	or	%r5, %r5, %r6
++	sync
++	mtspr	SPR_HID0, %r5
++	sync
++	isync
++	mfmsr	%r5
++	oris	%r5, %r5, PSL_POW@h
++2:	sync
++	mtmsr	%r5
++	isync
++	b	2b
++1:	lis	%r4, _C_LABEL(pb_sleep_save)@ha
++	addi	%r4, %r4, _C_LABEL(pb_sleep_save)@l
++	lwz	%r1, 0(%r4)
++	lwz	%r2, 4(%r4)
++	lmw	%r13, 8(%r4)
++	lwz	%r5, 84(%r4)
++	mtlr	%r5
++	lwz	%r5, 88(%r4)
++	mtcr	%r5
++	lwz	%r5, 100(%r4)
++	sync
++	mtspr	SPR_HID0, %r5
++	sync
++	isync
++	li	%r3, 1
++	blr
++
++	.globl	_C_LABEL(pb_sreset_stub), _C_LABEL(pb_sreset_stub_end)
++_C_LABEL(pb_sreset_stub):
++	lis	%r3, _C_LABEL(pb_sleep_save)@ha
++	addi	%r3, %r3, _C_LABEL(pb_sleep_save)@l
++	mfspr	%r4, SPR_SRR0
++	stw	%r4, 104(%r3)
++	mfspr	%r4, SPR_SRR1
++	stw	%r4, 108(%r3)
++	mftb	%r4
++	stw	%r4, 112(%r3)
++	lis	%r4, 0x5741
++	ori	%r4, %r4, 0x4b45
++	stw	%r4, 116(%r3)
++	lwz	%r4, 92(%r3)
++	mtspr	SPR_SRR1, %r4
++	lwz	%r4, 96(%r3)
++	mtspr	SPR_SRR0, %r4
++	rfi
++_C_LABEL(pb_sreset_stub_end):
 +
 +#include <powerpc/powerpc/locore_subr.S>
 +/* Kernel entry loads only SR12-14 (see RESTORE_KERN_SRS in trap_subr.S) */
@@ -7174,10 +7452,10 @@ index 000000000..82e55f303
 +}
 diff --git a/sys/arch/evbppc/pb1400/pb1400var.h b/sys/arch/evbppc/pb1400/pb1400var.h
 new file mode 100644
-index 000000000..52a25cea9
+index 000000000..a293b5d54
 --- /dev/null
 +++ b/sys/arch/evbppc/pb1400/pb1400var.h
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,166 @@
 +/*	$NetBSD$	*/
 +
 +/*-
@@ -7334,6 +7612,12 @@ index 000000000..52a25cea9
 +void	pb1400_cnputc(dev_t, int);
 +
 +void	pb1400_pic_watchdog_start(void);
++
++/* dev/pbpmu.c: backlight (used by ecscfb for wsdisplay brightness/backlight) */
++int	pbpmu_set_brightness(int);	/* 0-127 */
++int	pbpmu_get_brightness(void);
++int	pbpmu_set_backlight(int);
++int	pbpmu_get_backlight(void);
 +
 +#endif /* _EVBPPC_PB1400_PB1400VAR_H_ */
 +int	trex_io_mode(bus_space_tag_t, int);	/* dev/trex.c: 16-bit I/O variant */
