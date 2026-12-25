@@ -44,7 +44,6 @@ A boot log from the real machine (`dmesg`, `vmstat -i`, `top`) is in [hardware-l
 | [`netbsd/pb1400-port.diff`](netbsd/pb1400-port.diff) | the whole port as one patch against NetBSD-current (`netbsd/UPSTREAM-BASE`) |
 | [`netbsd/sys/`](netbsd/sys/) | the new files of the port, for reading without applying the patch |
 | [`boot/`](boot/) | boot loader: 68k stage 1 in the HFS boot blocks (menu: 1 = Mac OS, 2 = NetBSD, 3 = rescue kernel), PowerPC stage 2 (MMU-off hand-off like BootX), and the tools to install it |
-| [`bootmenu/`](bootmenu/) | graphical boot menu for several systems, replaces the text menu |
 | [`mac-installer/`](mac-installer/) | "PB1400 Boot", a small Mac OS program that installs the boot menu from inside Mac OS (Retro68) |
 | [`emulator/mame-pb1400.diff`](emulator/mame-pb1400.diff) | a MAME driver for the PowerBook 1400 (`macpb1400`), used for most of the development |
 | [`desktop/`](desktop/) | pbwm, pbfinder, pbedit: a small Xlib desktop in the style of System 7 |
@@ -72,6 +71,19 @@ As far as we could find, nobody had booted NetBSD on a NuBus PowerMac or PowerBo
   successful boot had ever been reported.
 - Linux ran on these machines through the nubus-pmac project (and MkLinux earlier); its device tree
   and drivers were the best hardware documentation available.
+
+## The PowerBook 1400 projects
+
+| Repository | What it is |
+|---|---|
+| [bootmenu-pb1400](https://github.com/huppiflupp/bootmenu-pb1400) | graphical boot menu that starts all of them |
+| **netbsd-pb1400** (this one) | NetBSD, and the MAME driver for the PowerBook 1400 |
+| [beos-pb1400](https://github.com/huppiflupp/beos-pb1400) | BeOS R5 |
+| [rhapsody-pb1400](https://github.com/huppiflupp/rhapsody-pb1400) | Apple Rhapsody DR2 |
+| [winnt-pb1400](https://github.com/huppiflupp/winnt-pb1400) | Windows NT 4.0 |
+| [aros-pb1400](https://github.com/huppiflupp/aros-pb1400) | AROS |
+| [os2-pb1400](https://github.com/huppiflupp/os2-pb1400) | OS/2 Warp (PowerPC Edition) |
+| [adb-pico](https://github.com/huppiflupp/adb-pico) | Raspberry Pi Pico as an ADB keyboard, for remote control |
 
 ## How this was made — please read
 
