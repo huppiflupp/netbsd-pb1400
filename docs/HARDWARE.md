@@ -126,5 +126,5 @@ machine: 6.
 3 TxD−, 4 GND, 5 RxD−, 6 TxD+, 7 GPi, 8 RxD+. A standard RS-232 USB adapter works with the usual
 Mac modem cable plus null modem. Mac OS powers the port with PMU command 0x11/0x84 and clears bits 2
 and 7 (active-low driver enables) of the Whitney byte at 0x50F96000 (`sysctl machdep.scc_ctl`).
-**Open issue:** on the test machine no data arrives even under Mac OS with ZTerm, and a loopback at
-the cable end returned nothing; the cable/adapter chain is the prime suspect (see FINDINGS).
+**Untested on the real machine.** Do not confuse it with the 4-pin ADB port next to it, which carries +5 V:
+our cable had a 4-pin plug, so all our tests were in the wrong port (see FINDINGS).

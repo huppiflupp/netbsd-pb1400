@@ -205,7 +205,9 @@ with data 0x84, then it clears bits 2 and 7 of the Whitney byte at 0x50F96000 (a
 driver enables); switching off sends 0x11/0x04 and sets the bits again. On the real machine both
 were already in the "on" state and the SCC transmits (TX interrupts match the characters sent), yet
 nothing arrived at the other end even under Mac OS with ZTerm, and the USB-serial adapter went hot.
-The serial console on real hardware is therefore still unverified; a new cable is needed.
+The explanation came on 25 December 2026: the plug of our cable has 4 pins, so it had been in the ADB port all the
+time (+5 V on pin 3, which may be why the adapter went hot). The serial port has 8 pins and has never been tested;
+none of the results above say anything about it.
 
 ## Desktop (X11)
 

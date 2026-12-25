@@ -31,7 +31,7 @@ blocks, so Mac OS stays installed next to NetBSD.
 | CPU idle (`machdep.idle_mode`) | DOZE (default) and NAP work: CPU asleep 96–98 % of idle time |
 | Sound output (Singer/EASC, 22 kHz stereo) (`pbaudio`) | works (playback only) |
 | X11 (Xorg wsfb) | runs, slowly; 48 MB RAM is tight. A System 7 style desktop (window manager, file manager, editor) is in [desktop/](desktop/) |
-| Serial port (SCC 85C30, `zstty`) | driver attaches, works in the emulator; power-up path from the ROM done, **no output on the real machine yet** (cable suspected) |
+| Serial port (SCC 85C30, `zstty`) | driver attaches, works in the emulator; power-up path from the ROM done, **untested on the real machine**: our cable had a 4-pin plug and sat in the ADB port, the serial port has 8 pins |
 | SCSI (NCR 53C80, `pbsbc`) | attaches; untested with devices on real hardware |
 | Floppy (82078), sleep, IrDA, sound input, video-out card | not supported (sleep: diagnostic only) |
 
@@ -44,6 +44,7 @@ A boot log from the real machine (`dmesg`, `vmstat -i`, `top`) is in [hardware-l
 | [`netbsd/pb1400-port.diff`](netbsd/pb1400-port.diff) | the whole port as one patch against NetBSD-current (`netbsd/UPSTREAM-BASE`) |
 | [`netbsd/sys/`](netbsd/sys/) | the new files of the port, for reading without applying the patch |
 | [`boot/`](boot/) | boot loader: 68k stage 1 in the HFS boot blocks (menu: 1 = Mac OS, 2 = NetBSD, 3 = rescue kernel), PowerPC stage 2 (MMU-off hand-off like BootX), and the tools to install it |
+| [`bootmenu/`](bootmenu/) | graphical boot menu for several systems, replaces the text menu |
 | [`mac-installer/`](mac-installer/) | "PB1400 Boot", a small Mac OS program that installs the boot menu from inside Mac OS (Retro68) |
 | [`emulator/mame-pb1400.diff`](emulator/mame-pb1400.diff) | a MAME driver for the PowerBook 1400 (`macpb1400`), used for most of the development |
 | [`desktop/`](desktop/) | pbwm, pbfinder, pbedit: a small Xlib desktop in the style of System 7 |
